@@ -153,6 +153,28 @@ pub struct VideoFrameStart<'a, Ctx> {
     pub(crate) is_random_access_point: bool,
     pub(crate) is_disposable: bool,
     pub(crate) has_new_parameters: bool,
+    pub(crate) is_usable: bool,
+
+    /// True if packets were lost immediately before this frame, and it may be
+    /// missing its beginning. Used to compute `is_usable`.
+    pub(crate) missing_prefix: bool,
+
+    /// True if this is a leading picture of the latest random access point
+    /// which may reference pictures preceding that random access point in
+    /// decoding order: an H.265 "random access skipped leading (RASL)"
+    /// picture, or the H.264 equivalent (a picture following a recovery point
+    /// in decoding order but preceding it in output order). Used to compute
+    /// `is_usable`.
+    pub(crate) is_rasl: bool,
+
+    /// True if this is a random access point whose RASL pictures' references
+    /// before it aren't available, or aren't the right pictures. Used to
+    /// compute `is_usable`.
+    ///
+    /// * H.265: an IRAP picture with `NoRaslOutputFlag` 1 (section 8.1.3).
+    /// * H.264: a recovery point with `broken_link_flag` 1 (section D.2.8).
+    ///   Not set for an IDR picture, which has no such pictures.
+    pub(crate) breaks_link: bool,
     pub(crate) parameters: Option<&'a VideoParameters>,
 }
 
@@ -183,6 +205,14 @@ impl<Ctx> VideoFrameStart<'_, Ctx> {
     #[inline]
     pub fn is_disposable(&self) -> bool {
         self.is_disposable
+    }
+
+    /// Returns if this frame appears to be usable by a decoder.
+    ///
+    /// See [`VideoFrameEnd::is_usable`].
+    #[inline]
+    pub fn is_usable(&self) -> bool {
+        self.is_usable
     }
 
     /// Returns if this frame appears to set new parameters.
@@ -301,6 +331,28 @@ pub struct VideoFrameEnd<'a, Ctx> {
     pub(crate) is_random_access_point: bool,
     pub(crate) is_disposable: bool,
     pub(crate) has_new_parameters: bool,
+    pub(crate) is_usable: bool,
+
+    /// True if packets were lost immediately before this frame, and it may be
+    /// missing its beginning. Used to compute `is_usable`.
+    pub(crate) missing_prefix: bool,
+
+    /// True if this is a leading picture of the latest random access point
+    /// which may reference pictures preceding that random access point in
+    /// decoding order: an H.265 "random access skipped leading (RASL)"
+    /// picture, or the H.264 equivalent (a picture following a recovery point
+    /// in decoding order but preceding it in output order). Used to compute
+    /// `is_usable`.
+    pub(crate) is_rasl: bool,
+
+    /// True if this is a random access point whose RASL pictures' references
+    /// before it aren't available, or aren't the right pictures. Used to
+    /// compute `is_usable`.
+    ///
+    /// * H.265: an IRAP picture with `NoRaslOutputFlag` 1 (section 8.1.3).
+    /// * H.264: a recovery point with `broken_link_flag` 1 (section D.2.8).
+    ///   Not set for an IDR picture, which has no such pictures.
+    pub(crate) breaks_link: bool,
     pub(crate) body: FrameBody<'a>,
 }
 
@@ -365,10 +417,9 @@ impl<Ctx> VideoFrameEnd<'_, Ctx> {
     ///     (those that follow this one in decoding order but precede it in
     ///     output order; in H.265, "random access skipped leading (RASL)"
     ///     pictures) may depend on pictures before this one, so they can't be
-    ///     decoded correctly when decoding starts here. Retina currently passes
-    ///     them through unmarked; a decoder starting here should discard them.
-    ///     All other pictures following this one don't depend on any pictures
-    ///     before it.
+    ///     decoded correctly when decoding starts here; see
+    ///     [`VideoFrameEnd::is_usable`]. All other pictures following this
+    ///     one don't depend on any pictures before it.
     #[inline]
     pub fn is_random_access_point(&self) -> bool {
         self.is_random_access_point
@@ -380,6 +431,61 @@ impl<Ctx> VideoFrameEnd<'_, Ctx> {
     #[inline]
     pub fn is_disposable(&self) -> bool {
         self.is_disposable
+    }
+
+    /// Returns if a decoder can use this frame, given every usable frame
+    /// before it.
+    ///
+    /// Callers that want a clean stream should decode, record, or forward
+    /// exactly the frames for which this is true.
+    ///
+    /// Currently, a frame is reported usable if it's complete, and either
+    /// it's a random access point or no packets have been lost and no corrupt
+    /// data has been found since the last complete random access point.
+    /// Frames before the first random access point aren't usable.
+    ///
+    /// Additionally, an open GOP's leading pictures which may reference
+    /// pictures before its random access point (see
+    /// [`VideoFrameEnd::is_random_access_point`]) are usable only if the
+    /// random access point itself was reached without loss since the one
+    /// before it. For H.265, these are "random access skipped leading (RASL)"
+    /// pictures. They're also unusable, even without loss, if the random
+    /// access point starts a new coded video sequence, as a BLA picture does,
+    /// or a CRA picture that's first or follows an end of sequence NAL unit:
+    /// decoders discard them, as the pictures they reference aren't available.
+    /// For H.264, these are pictures which follow a recovery point
+    /// in decoding order but precede it in output order, as determined by
+    /// picture order count. This is detected only for `pic_order_cnt_type` 0
+    /// (the most common) and 2 (which has no leading pictures). They're also
+    /// unusable, even without loss, if the recovery point SEI message has
+    /// `broken_link_flag` set, as after a splice.
+    ///
+    /// A frame is complete unless packets were lost immediately before it (or
+    /// it's the first frame, as the stream may have begun mid-picture) and its
+    /// first slice isn't the first slice of its picture. (Loss within a frame
+    /// abandons it; see [`VideoHandler::loss`].)
+    ///
+    /// This is conservative: loss taints every frame until the next random
+    /// access point, even though the lost data may have been disposable.
+    /// Future versions may track which frames reference which, and so report
+    /// more frames as usable.
+    ///
+    /// Gradual decoding refresh (periodic intra refresh) isn't supported yet:
+    /// after loss, or when joining such a stream, no frame is usable until the
+    /// next random access point, if any. Future versions may report frames as
+    /// usable from the start of a refresh. A decoder needs all of those, but
+    /// its output is correct only once the refresh completes.
+    ///
+    /// One case isn't detected: if packets carrying new parameter sets are
+    /// lost immediately before a random access point whose slices all arrive,
+    /// the frame is reported usable, but a decoder will use stale
+    /// parameters.
+    ///
+    /// This is only tracked by [`super::VideoDepacketizer::push`]; it's always
+    /// true in other contexts, such as within [`crate::client::Demuxed`].
+    #[inline]
+    pub fn is_usable(&self) -> bool {
+        self.is_usable
     }
 
     /// Returns true if this frame set new video parameters.
