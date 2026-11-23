@@ -3,6 +3,9 @@
 *   H.265: reject an SPS with an out-of-range
     `log2_max_pic_order_cnt_lsb_minus4` rather than overflowing (a panic in
     debug builds) while parsing its long-term reference pictures.
+*   H.265: reject an SPS or PPS whose scaling list data has an invalid
+    `scaling_list_delta_coef`, rather than ignoring the error and parsing the
+    rest of the set from the wrong position.
 
 ## `v0.4.23` (2026-12-28)
 
