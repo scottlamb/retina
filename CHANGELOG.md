@@ -1,3 +1,9 @@
+## unreleased
+
+*   H.265: reject an SPS with an out-of-range
+    `log2_max_pic_order_cnt_lsb_minus4` rather than overflowing (a panic in
+    debug builds) while parsing its long-term reference pictures.
+
 ## `v0.4.23` (2026-12-28)
 
 *   H.265: don't end an access unit on a prefix SEI NAL with the RTP mark bit
