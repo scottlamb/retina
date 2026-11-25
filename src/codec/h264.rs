@@ -2896,7 +2896,15 @@ mod tests {
     fn skip_end_of_fragment() {
         init_logging();
         let mut buf = MarkBuf::new(65536);
-        let mut d = super::Depacketizer::new(90_000, None).unwrap();
+        let mut d = super::Depacketizer::new(
+            90_000,
+            Some("packetization-mode=1;sprop-parameter-sets=Z00AKpWoHgCJ+WEAAAMAAQAAAwAyhA==,aO48gA=="),
+        )
+        .unwrap();
+        d.set_frame_format(crate::codec::FrameFormat {
+            parameter_set_insertion: crate::codec::ParameterSetInsertion::Never,
+            ..crate::codec::FrameFormat::TEST
+        });
         let timestamp0 = crate::Timestamp {
             timestamp: 0,
             clock_rate: NonZeroU32::new(90_000).unwrap(),

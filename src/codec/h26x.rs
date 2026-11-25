@@ -1277,7 +1277,7 @@ mod tests {
             pos
         };
         let mut buf = MarkBuf::new(16);
-        let mut a = Analyzer::new();
+        let mut a = Analyzer::with_parameters(&test_h264_parameters()).unwrap();
         let mut h = Data::default();
         a.start_au(ts, ());
         let mut scanner = AnnexBScanner::Pre {
@@ -1331,7 +1331,7 @@ mod tests {
                 pos
             };
             let mut buf = MarkBuf::new(16);
-            let mut a = Analyzer::new();
+            let mut a = Analyzer::with_parameters(&test_h264_parameters()).unwrap();
             let mut h = Data(Vec::new(), Some(accumulate));
             a.start_au(ts, ());
             let mut scanner = AnnexBScanner::Pre {
@@ -1396,6 +1396,17 @@ mod tests {
 
     /// Tests that [`PiecesReader`] returns `WouldBlock` at the end of an
     /// incomplete NAL, and EOF at the end of a complete one.
+    /// Returns H.264 parameters, so frames aren't
+    /// [`crate::codec::LossReason::MissingParameters`].
+    #[cfg(feature = "h264")]
+    fn test_h264_parameters() -> crate::codec::VideoParameters {
+        crate::codec::VideoParameters::from_h264_parameter_sets([
+            &b"\x67\x4d\x00\x2a\x95\xa8\x1e\x00\x89\xf9\x61\x00\x00\x03\x00\x01\x00\x00\x03\x00\x32\x84"[..],
+            b"\x68\xee\x3c\x80",
+        ])
+        .unwrap()
+    }
+
     #[cfg(any(feature = "h264", feature = "h265"))]
     #[test]
     fn pieces_reader_incomplete() {

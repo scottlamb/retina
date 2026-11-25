@@ -1519,6 +1519,26 @@ mod tests {
         assert_eq!(sets, [&vps_with_trailing[..], &sps[..], &pps[..]]);
     }
 
+    /// Returns a depacketizer with parameters from its SDP, so its frames
+    /// aren't [`crate::codec::LossReason::MissingParameters`], which doesn't
+    /// prepend them to frames.
+    fn test_depacketizer() -> super::Depacketizer<PacketContext> {
+        let mut d = super::Depacketizer::new(
+            90_000,
+            Some(
+                "sprop-vps=QAEMAf//AWAAAAMAsAAAAwAAAwBarAwAAAMABAAAAwAyqA==;\
+                 sprop-sps=QgEBAWAAAAMAsAAAAwAAAwBaoAWCAeFja5JFL83BQYFBAAADAAEAAAMADKE=;\
+                 sprop-pps=RAHA8saNA7NA",
+            ),
+        )
+        .unwrap();
+        d.set_frame_format(crate::codec::FrameFormat {
+            parameter_set_insertion: crate::codec::ParameterSetInsertion::Never,
+            ..crate::codec::FrameFormat::TEST
+        });
+        d
+    }
+
     /// Tests a stream with several PPSs, and a switch to another SPS.
     #[test]
     fn several_parameter_sets() {
@@ -1815,7 +1835,7 @@ mod tests {
     fn allow_inconsistent_fu_nal_header() {
         init_logging();
         let mut buf = MarkBuf::new(65536);
-        let mut d = super::Depacketizer::new(90_000, None).unwrap();
+        let mut d = test_depacketizer();
         let timestamp = crate::Timestamp {
             timestamp: 0,
             clock_rate: NonZeroU32::new(90_000).unwrap(),
@@ -1862,7 +1882,7 @@ mod tests {
     fn join_mid_fu() {
         init_logging();
         let mut buf = MarkBuf::new(65536);
-        let mut d = super::Depacketizer::new(90_000, None).unwrap();
+        let mut d = test_depacketizer();
         let pkt = |timestamp, sequence_number| TestPacket {
             ctx: PacketContext::dummy(),
             timestamp: crate::Timestamp {
@@ -1895,7 +1915,7 @@ mod tests {
     fn single_fragment_fu() {
         init_logging();
         let mut buf = MarkBuf::new(65536);
-        let mut d = super::Depacketizer::new(90_000, None).unwrap();
+        let mut d = test_depacketizer();
         let timestamp = crate::Timestamp {
             timestamp: 0,
             clock_rate: NonZeroU32::new(90_000).unwrap(),
@@ -1931,7 +1951,7 @@ mod tests {
     fn empty_fragment() {
         init_logging();
         let mut buf = MarkBuf::new(65536);
-        let mut d = super::Depacketizer::new(90_000, None).unwrap();
+        let mut d = test_depacketizer();
         let timestamp = crate::Timestamp {
             timestamp: 0,
             clock_rate: NonZeroU32::new(90_000).unwrap(),
@@ -1992,7 +2012,7 @@ mod tests {
     fn skip_end_of_fragment() {
         init_logging();
         let mut buf = MarkBuf::new(65536);
-        let mut d = super::Depacketizer::new(90_000, None).unwrap();
+        let mut d = test_depacketizer();
         let timestamp0 = crate::Timestamp {
             timestamp: 0,
             clock_rate: NonZeroU32::new(90_000).unwrap(),
@@ -2134,7 +2154,7 @@ mod tests {
         use crate::codec::{Accumulate, Position};
         init_logging();
         let mut buf = MarkBuf::new(65536);
-        let mut d = super::Depacketizer::new(90_000, None).unwrap();
+        let mut d = test_depacketizer();
         for accumulate in [Accumulate::Yes, Accumulate::No] {
             let mut h = Recorder::new(accumulate);
             let push = |d: &mut super::Depacketizer<PacketContext>,

@@ -526,7 +526,7 @@ impl<Ctx: Clone> Analyzer<Ctx> {
                 },
             );
             self.decodability = decodability;
-            r.map_err(|e| LossReason::Corrupt(Corruption::new(e)))
+            r
         };
         self.discard_au();
         if let Err(reason) = r {
@@ -740,7 +740,8 @@ impl<Ctx: Clone> Analyzer<Ctx> {
         end_ctx: &Ctx,
         buf: &MarkBuf,
         handler: &mut impl VideoHandler<Ctx>,
-    ) -> Result<(), String> {
+    ) -> Result<(), LossReason> {
+        let corrupt = |e: String| LossReason::Corrupt(Corruption::new(e));
         let view = AuView {
             parameters: &mut self.parameters,
             recovery_point_poc: &self.recovery_point_poc,
@@ -772,7 +773,22 @@ impl<Ctx: Clone> Analyzer<Ctx> {
             None => None,
             Some(mut np) => match np.parsed.take() {
                 Some(p) => Some(p),
-                None => view.parse_new_params(&np, au.meta.activate)?,
+                None => match view
+                    .parse_new_params(&np, au.meta.activate)
+                    .map_err(corrupt)?
+                {
+                    Some(p) => Some(p),
+                    None => {
+                        // Incomplete, such as a PPS whose SPS hasn't arrived.
+                        // Keep them for a later slice.
+                        let mut keep = np.sets();
+                        if let Some(d) = self.pending.take() {
+                            keep.apply(*d);
+                        }
+                        self.pending = Some(keep);
+                        None
+                    }
+                },
             },
         };
         let mut has_new_parameters = false;
@@ -782,6 +798,9 @@ impl<Ctx: Clone> Analyzer<Ctx> {
                 .as_ref()
                 .is_none_or(|o| o.generic_parameters != p.generic_parameters);
             *view.parameters = Some(p);
+        }
+        if view.parameters.is_none() {
+            return Err(LossReason::MissingParameters);
         }
 
         if au.meta.leading.is_none() {
@@ -1255,6 +1274,17 @@ impl AuView<'_> {
         if self.activate(au, buf).is_err() {
             return; // try again after more data.
         }
+        let has_params = au
+            .meta
+            .new_params
+            .as_ref()
+            .and_then(|np| np.parsed.as_ref())
+            .or(self.parameters.as_ref())
+            .is_some();
+        if !has_params {
+            // `finalize` reports the loss: corrupt or missing parameters.
+            return;
+        }
         let new_params = au
             .meta
             .new_params
@@ -1501,6 +1531,52 @@ mod tests {
 
     fn ts() -> crate::Timestamp {
         crate::Timestamp::new(0, std::num::NonZeroU32::new(90_000).unwrap(), 0).unwrap()
+    }
+
+    /// Reports frames before any parameters as
+    /// [`crate::codec::LossReason::MissingParameters`], without starting them.
+    #[test]
+    fn missing_parameters() {
+        const SPS: &[u8] = b"\x67\x4d\x00\x2a\x95\xa8\x1e\x00\x89\xf9\x61\x00\x00\x03\x00\x01\x00\x00\x03\x00\x32\x84";
+        const PPS: &[u8] = b"\x68\xee\x3c\x80";
+        #[derive(Default)]
+        struct Events {
+            starts: usize,
+            ends: Vec<u32>,
+            missing: Vec<u32>,
+        }
+        impl VideoHandler<u32> for Events {
+            fn frame_start(&mut self, _: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                self.starts += 1;
+                Accumulate::No
+            }
+            fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, u32>) {
+                self.ends.push(*fe.start_ctx());
+            }
+            fn loss(&mut self, l: &Loss<'_, u32>) {
+                assert_eq!(l.reason(), &crate::codec::LossReason::MissingParameters);
+                self.missing.push(*l.ctx());
+            }
+        }
+        let mut a = Analyzer::new();
+        let mut buf = MarkBuf::new(4096);
+        let mut e = Events::default();
+        let mut au = |ctx: u32, nals: &[&[u8]], e: &mut Events| {
+            a.start_au(ts(), ctx);
+            for nal in nals {
+                let pos = append_data(&mut buf, nal);
+                a.push_nal(&buf, pos, nal.len()).unwrap();
+                a.stream(&buf, e);
+            }
+            a.finish_au(&buf, &ctx, e);
+        };
+        au(0, &[b"\x41p"], &mut e);
+        au(1, &[PPS, b"\x65idr"], &mut e); // a PPS alone isn't enough.
+        au(2, &[SPS, b"\x65idr"], &mut e); // nor an SPS, but now both are known.
+        au(3, &[b"\x41p"], &mut e);
+        assert_eq!(e.missing, [0, 1]);
+        assert_eq!(e.ends, [2, 3]);
+        assert_eq!(e.starts, 2);
     }
 
     /// Checks that `events` are a NAL unit's data, split into several

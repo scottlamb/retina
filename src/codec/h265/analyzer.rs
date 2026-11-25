@@ -474,7 +474,7 @@ impl<Ctx: Clone> Analyzer<Ctx> {
                 },
             );
             self.decodability = decodability;
-            r.map_err(|e| LossReason::Corrupt(Corruption::new(e)))
+            r
         };
         self.discard_au();
         if let Err(reason) = r {
@@ -680,7 +680,8 @@ impl<Ctx: Clone> Analyzer<Ctx> {
         end_ctx: &Ctx,
         buf: &MarkBuf,
         handler: &mut impl VideoHandler<Ctx>,
-    ) -> Result<(), String> {
+    ) -> Result<(), LossReason> {
+        let corrupt = |e: String| LossReason::Corrupt(Corruption::new(e));
         if !au.trimmed && enabled!(tracing::Level::DEBUG) {
             log_access_unit(&self.nals, au);
         }
@@ -712,7 +713,7 @@ impl<Ctx: Clone> Analyzer<Ctx> {
                     });
                 }
                 self.pending = pending;
-                return Err(e);
+                return Err(corrupt(e));
             }
         }
         if au.started.is_none() && !au.meta.seen_vcl {
@@ -734,7 +735,22 @@ impl<Ctx: Clone> Analyzer<Ctx> {
             None => None,
             Some(mut np) => match np.parsed.take() {
                 Some(p) => Some(p),
-                None => view.parse_new_params(&np, au.meta.activate)?,
+                None => match view
+                    .parse_new_params(&np, au.meta.activate)
+                    .map_err(corrupt)?
+                {
+                    Some(p) => Some(p),
+                    None => {
+                        // Incomplete, such as a PPS whose SPS hasn't arrived.
+                        // Keep them for a later slice.
+                        let mut keep = np.sets();
+                        if let Some(d) = self.pending.take() {
+                            keep.apply(*d);
+                        }
+                        self.pending = Some(keep);
+                        None
+                    }
+                },
             },
         };
         let mut has_new_parameters = false;
@@ -744,6 +760,9 @@ impl<Ctx: Clone> Analyzer<Ctx> {
                 .as_ref()
                 .is_none_or(|o| o.generic_parameters != p.generic_parameters);
             self.parameters = Some(p);
+        }
+        if self.parameters.is_none() {
+            return Err(LossReason::MissingParameters);
         }
 
         let missing_prefix = au.after_loss && au.meta.first_vcl_starts_picture != Some(true);
@@ -1119,6 +1138,17 @@ impl AuView<'_> {
         }
         if au.meta.corrupt.is_some() {
             return; // `finalize` reports the loss.
+        }
+        let has_params = au
+            .meta
+            .new_params
+            .as_ref()
+            .and_then(|np| np.parsed.as_ref())
+            .or(self.parameters.as_ref())
+            .is_some();
+        if !has_params {
+            // `finalize` reports the loss: corrupt or missing parameters.
+            return;
         }
         let mut is_random_access_point = au.meta.is_random_access_point;
         let mut is_rasl = au.meta.is_rasl;

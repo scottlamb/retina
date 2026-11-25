@@ -1844,7 +1844,15 @@ mod tests {
         }
 
         crate::testutil::init_logging();
-        let mut d = Depacketizer::new(&PayloadFormat::new("video", "h265", 90_000)).unwrap();
+        let mut d = Depacketizer::new(
+            &PayloadFormat::new("video", "h265", 90_000).with_fmtp(
+                "sprop-vps=QAEMAf//AWAAAAMAsAAAAwAAAwBarAwAAAMABAAAAwAyqA==;\
+             sprop-sps=QgEBAWAAAAMAsAAAAwAAAwBaoAWCAeFja5JFL83BQYFBAAADAAEAAAMADKE=;\
+             sprop-pps=RAHA8saNA7NA"
+                    .to_owned(),
+            ),
+        )
+        .unwrap();
         let mut buf = MarkBuf::new(65536);
         let mut h = H::default();
         let mut push = |seq: u16, ts: i64, loss: u16, payload: &[u8], h: &mut H| {
@@ -1868,13 +1876,15 @@ mod tests {
         };
 
         // NAL headers: CRA_NUT (21), RASL_N (8), RADL_N (6), TRAIL_R (1).
-        // Slice bodies starting with bit 1 have `first_slice_segment_in_pic_flag`.
-        const CRA: &[u8] = b"\x2a\x01\x80cra";
-        const BLA: &[u8] = b"\x20\x01\x80bla"; // BLA_W_LP (16).
+        // Slice segment headers valid for the SPS and PPS above (16-bit POC
+        // LSBs, no candidate short-term RPSs, long-term references), through
+        // their references: an I slice of PPS 0 with empty RPSs.
+        const CRA: &[u8] = b"\x2a\x01\xac\x00\x01\xe0cra";
+        const BLA: &[u8] = b"\x20\x01\xac\x00\x01\xe0bla"; // BLA_W_LP (16).
         const EOS: &[u8] = b"\x48\x01"; // EOS_NUT (36).
-        const RASL: &[u8] = b"\x10\x01\x80rasl";
-        const RADL: &[u8] = b"\x0c\x01\x80radl";
-        const TRAIL: &[u8] = b"\x02\x01\x80trail";
+        const RASL: &[u8] = b"\x10\x01\xd8\x00\x03\xc0rasl";
+        const RADL: &[u8] = b"\x0c\x01\xd8\x00\x03\xc0radl";
+        const TRAIL: &[u8] = b"\x02\x01\xd8\x00\x03\xc0trail";
         push(0, 0, 0, CRA, &mut h); // decoding starts here.
         push(1, 1, 0, RASL, &mut h);
         push(2, 2, 0, RADL, &mut h);

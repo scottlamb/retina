@@ -684,6 +684,16 @@ pub enum LossReason {
     /// The depacketizer discards the frame and resynchronizes at the next
     /// frame boundary.
     Evicted,
+
+    /// An H.264 or H.265 frame arrived before any parameters (SPS and PPS,
+    /// and for H.265, VPS) it could use: none were in the stream's SDP or
+    /// in-band before it, or out of band via
+    /// [`super::h26x::NalAnalyzer::push_parameter_set`]. No decoder could
+    /// decode it.
+    ///
+    /// This is typical of a stream joined mid-GOP whose SDP lacks the
+    /// parameters, until its first random access point.
+    MissingParameters,
 }
 
 /// Details of corrupt data, as reported by [`LossReason::Corrupt`].
