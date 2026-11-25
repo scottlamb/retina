@@ -1598,13 +1598,26 @@ mod tests {
         // Each picture's slices name a PPS; the first slice segment's header
         // begins with `first_slice_segment_in_pic_flag`, (for IRAP pictures)
         // `no_output_of_prior_pics_flag`, and `slice_pic_parameter_set_id`.
+        // ue(0) is `1`, ue(1) is `010`, ue(2) is `011`. These SPSs and PPSs
+        // have no extra slice header bits, 16-bit POC LSBs, no candidate
+        // short-term RPSs, and long-term references.
         let idr = |pps_id: u8| -> Vec<u8> {
-            // 1, 0, ue(pps_id): ue(0) is `1`, ue(2) is `011`.
-            vec![0x26, 0x01, if pps_id == 0 { 0xa0 } else { 0x98 }]
+            // 1, 0, ue(pps_id), ue(2) (I slice).
+            [
+                &[0x26, 0x01][..],
+                if pps_id == 0 { b"\xae" } else { b"\x9b\x80" },
+            ]
+            .concat()
         };
         let trail = |pps_id: u8| -> Vec<u8> {
-            // 1, ue(pps_id): ue(0) is `1`, ue(1) is `010`.
-            vec![0x02, 0x01, if pps_id == 0 { 0xc0 } else { 0xa0 }]
+            // 1, ue(pps_id), ue(2), 16 POC LSBs, 0 (explicit short-term RPS),
+            // ue(0) and ue(0) (empty), ue(0) (no long-term pictures).
+            let hdr: &[u8] = if pps_id == 0 {
+                b"\xd8\x00\x03\xc0"
+            } else {
+                b"\xa6\x00\x00\xf0"
+            };
+            [&[0x02, 0x01][..], hdr].concat()
         };
         let mut buf = MarkBuf::new(65536);
         let mut seq = 0;

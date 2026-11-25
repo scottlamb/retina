@@ -59,10 +59,28 @@ fn generated_frames() -> Vec<Frame> {
                     _ => 1 + rand(4000),
                 };
                 let mut nal = vec![slice_type << 1, 0x01];
-                nal.extend((0..len).map(|_| rand(256) as u8));
+                nal.extend((0..len.max(4)).map(|_| rand(256) as u8));
 
-                // `first_slice_segment_in_pic_flag`.
-                nal[2] = if s == 0 { nal[2] | 0x80 } else { nal[2] & 0x7f };
+                if s == 0 {
+                    // A first slice segment header valid for `SPS` and
+                    // `PPS` (no extra slice header bits, 16-bit POC LSBs,
+                    // no candidate short-term RPSs, long-term references),
+                    // through its references; the rest is random:
+                    // * IDR: 1 (first_slice_segment_in_pic_flag),
+                    //   0 (no_output_of_prior_pics_flag), ue(0) (PPS), ue(2)
+                    //   (I slice).
+                    // * TRAIL: 1, ue(0), ue(2), 16 POC LSB bits, 0 (explicit
+                    //   short-term RPS), ue(0), ue(0) (empty), ue(0) (no
+                    //   long-term pictures).
+                    if is_random_access_point {
+                        nal[2] = 0xac | (nal[2] & 0x03);
+                    } else {
+                        nal[2..5].copy_from_slice(&[0xd8, 0x00, 0x03]);
+                        nal[5] |= 0x80;
+                    }
+                } else {
+                    nal[2] &= 0x7f; // not `first_slice_segment_in_pic_flag`.
+                }
                 nals.push(nal);
             }
             Frame {

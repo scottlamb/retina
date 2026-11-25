@@ -225,9 +225,11 @@ pub trait NalAnalyzer<Ctx> {
     ///
     /// `end_ctx` will be supplied as [`crate::codec::VideoFrameEnd::end_ctx`].
     /// If the access unit is invalid (for example, it has an invalid
-    /// parameter set, or a NAL unit is still in progress), reports
-    /// [`crate::codec::LossReason::Corrupt`] to [`VideoHandler::loss`] instead
-    /// of finishing the frame. An access unit without slices produces no
+    /// parameter set, a NAL unit is still in progress, or, for H.265, its
+    /// first slice segment header is invalid or names an unknown PPS),
+    /// reports [`crate::codec::LossReason::Corrupt`] to [`VideoHandler::loss`]
+    /// instead of finishing the frame. An access unit known to be corrupt
+    /// before it ends never starts a frame. An access unit without slices produces no
     /// events.
     ///
     /// # Panics
@@ -281,6 +283,20 @@ impl<P> NewParams<P> {
             invalid: self.invalid.clone(),
             parsed: None,
         })
+    }
+
+    /// Applies `later`, changes relative to these, to these.
+    pub(crate) fn apply(&mut self, later: Self) {
+        for set in later.sets {
+            match self.sets.iter_mut().find(|s| s.key == set.key) {
+                Some(s) => *s = set,
+                None => self.sets.push(set),
+            }
+        }
+        if self.invalid.is_none() {
+            self.invalid = later.invalid;
+        }
+        self.parsed = None;
     }
 
     /// Notes a parameter set whose key couldn't be parsed.

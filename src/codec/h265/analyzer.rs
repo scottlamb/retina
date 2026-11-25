@@ -176,6 +176,10 @@ struct FrameMeta {
     /// The SPS the picture's PPS refers to, if it's not the one active
     /// before this access unit.
     activate: Option<u32>,
+
+    /// Why the access unit is corrupt, if its first slice segment header
+    /// shows it is. The frame doesn't start; it's reported as loss.
+    corrupt: Option<String>,
 }
 
 impl FrameMeta {
@@ -221,6 +225,7 @@ impl Default for FrameMeta {
             param_override: None,
             pic_refs_parsed: false,
             activate: None,
+            corrupt: None,
         }
     }
 }
@@ -694,6 +699,21 @@ impl<Ctx: Clone> Analyzer<Ctx> {
         if au.meta.seen_vcl {
             // The access unit is complete, so `NeedMoreData` is impossible.
             let _ = view.parse_pic_refs(au, buf);
+            if let Some(e) = au.meta.corrupt.take() {
+                // Its parameter sets still take effect, at the next slice.
+                let mut pending = au.meta.new_params.take().map(|np| np.sets());
+                if let Some(d) = au.meta.deferred.take() {
+                    pending = Some(match pending {
+                        None => d,
+                        Some(mut p) => {
+                            p.apply(*d);
+                            p
+                        }
+                    });
+                }
+                self.pending = pending;
+                return Err(e);
+            }
         }
         if au.started.is_none() && !au.meta.seen_vcl {
             // No frame_start, so no frame_end is owed. The parameter sets
@@ -943,6 +963,19 @@ impl AuView<'_> {
             au.meta.pic_refs_parsed = true;
             return Ok(());
         };
+        if au
+            .meta
+            .new_params
+            .as_ref()
+            .and_then(|np| np.parsed.as_ref())
+            .is_none()
+            && self.parameters.is_none()
+        {
+            // No parameters yet, so the picture isn't decodable, and its
+            // slice segment header can't be checked.
+            au.meta.pic_refs_parsed = true;
+            return Ok(());
+        }
         let mut r = h264_reader::rbsp::BitReader::new(h264_reader::rbsp::ByteReader::without_skip(
             crate::codec::h26x::PiecesReader::new(buf, pieces, complete),
         ));
@@ -955,7 +988,7 @@ impl AuView<'_> {
             }
             Err(nal::SliceError::Incomplete) => return Err(NeedMoreData),
             Err(nal::SliceError::Invalid(e)) => {
-                debug!(error = %e, "Unable to parse slice segment header");
+                au.meta.corrupt = Some(format!("invalid slice segment header: {e}"));
                 au.meta.pic_refs_parsed = true;
                 return Ok(());
             }
@@ -983,8 +1016,19 @@ impl AuView<'_> {
             .as_ref()
             .and_then(|np| np.parsed.as_ref())
             .or(self.parameters.as_ref());
-        let Some(sp) = params.and_then(|p| p.slice_params(pps_id)) else {
-            debug!(pps_id, "Slice segment refers to an unknown PPS");
+        let Some(params) = params else {
+            // Activating the PPS's SPS failed (it's unknown or doesn't parse),
+            // and no parameters were in effect before.
+            au.meta.corrupt = Some(format!(
+                "slice segment's PPS {pps_id} refers to an unusable SPS"
+            ));
+            au.meta.pic_refs_parsed = true;
+            return Ok(());
+        };
+        let Some(sp) = params.slice_params(pps_id) else {
+            // Either the PPS is unknown, or it or its SPS doesn't parse.
+            // Either way, the picture can't be decoded.
+            au.meta.corrupt = Some(format!("slice segment refers to unknown PPS {pps_id}"));
             au.meta.pic_refs_parsed = true;
             return Ok(());
         };
@@ -992,7 +1036,7 @@ impl AuView<'_> {
             Ok(_) => {}
             Err(nal::SliceError::Incomplete) => return Err(NeedMoreData),
             Err(nal::SliceError::Invalid(e)) => {
-                debug!(error = %e, "Unable to parse slice segment header")
+                au.meta.corrupt = Some(format!("invalid slice segment header: {e}"));
             }
         }
         au.meta.pic_refs_parsed = true;
@@ -1072,6 +1116,9 @@ impl AuView<'_> {
         }
         if self.parse_pic_refs(au, buf).is_err() {
             return; // try again once more of the slice segment header arrives.
+        }
+        if au.meta.corrupt.is_some() {
+            return; // `finalize` reports the loss.
         }
         let mut is_random_access_point = au.meta.is_random_access_point;
         let mut is_rasl = au.meta.is_rasl;
@@ -1251,8 +1298,8 @@ mod tests {
     use crate::buf::MarkBuf;
     use crate::codec::h26x::NalAnalyzer as _;
     use crate::codec::{
-        Accumulate, FrameFormat, Loss, ParameterSetInsertion, VideoFrameEnd, VideoFrameStart,
-        VideoHandler, VideoParameters,
+        Accumulate, FrameFormat, Loss, LossReason, ParameterSetInsertion, VideoFrameEnd,
+        VideoFrameStart, VideoHandler, VideoParameters,
     };
 
     /// An event delivered to [`Events`].
@@ -1453,10 +1500,12 @@ mod tests {
         let vps = b64("QAEMAf//AWAAAAMAkAAAAwAAAwA/LAwAAgAAAwAoAAIAAgACgA==");
         let sps = b64("QgEBAWAAAAMAkAAAAwAAAwA/oAUCAXFlLkkyS7I=");
         let pps = b64("RAHA8vAzJA==");
-        const IDR: &[u8] = b"\x26\x01\x80idr"; // IDR_W_RADL.
-        const TRAIL: &[u8] = b"\x02\x01\x80t"; // TRAIL_R.
-        const CRA: &[u8] = b"\x2a\x01\x80cra"; // CRA_NUT.
-        const RASL: &[u8] = b"\x10\x01\x80rasl"; // RASL_R.
+        // Slice segment headers valid for this SPS and PPS, through their
+        // references; see `crate::codec::h265::nal::SliceParams::parse_refs`.
+        const IDR: &[u8] = b"\x26\x01\xaeidr"; // IDR_W_RADL.
+        const TRAIL: &[u8] = b"\x02\x01\xd8\x06t"; // TRAIL_R.
+        const CRA: &[u8] = b"\x2a\x01\xac\x03cra"; // CRA_NUT.
+        const RASL: &[u8] = b"\x10\x01\xd8\x06rasl"; // RASL_R.
         let mut buf = MarkBuf::new(64);
         let mut a = Analyzer::new();
         let mut r = Recorder::default();
@@ -1502,6 +1551,131 @@ mod tests {
         );
     }
 
+    /// Reports access units whose first slice segment header shows they're
+    /// corrupt as loss, without starting a frame. Their parameter sets still
+    /// take effect.
+    #[test]
+    fn corrupt_slice_segment_headers() {
+        use base64::Engine as _;
+        let b64 = |s| base64::engine::general_purpose::STANDARD.decode(s).unwrap();
+        let vps = b64("QAEMAf//AWAAAAMAkAAAAwAAAwA/LAwAAgAAAwAoAAIAAgACgA==");
+        let sps = b64("QgEBAWAAAAMAkAAAAwAAAwA/oAUCAXFlLkkyS7I=");
+        let pps = b64("RAHA8vAzJA==");
+        const IDR: &[u8] = b"\x26\x01\xaeidr";
+        const TRAIL: &[u8] = b"\x02\x01\xd8\x06t";
+
+        // 1, ue(5) = `00110`: PPS 5, which isn't known.
+        const UNKNOWN_PPS: &[u8] = b"\x02\x01\x98t";
+
+        // 1, ue(0), ue(2), then the NAL ends within the POC LSBs.
+        const TRUNCATED: &[u8] = b"\x02\x01\xd8";
+
+        #[derive(Default)]
+        struct Events {
+            starts: usize,
+            ends: Vec<u32>,
+            corrupt: Vec<u32>,
+        }
+        impl VideoHandler<u32> for Events {
+            fn frame_start(&mut self, _: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                self.starts += 1;
+                Accumulate::No
+            }
+            fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, u32>) {
+                self.ends.push(*fe.start_ctx());
+            }
+            fn loss(&mut self, l: &Loss<'_, u32>) {
+                assert!(
+                    matches!(l.reason(), LossReason::Corrupt(_)),
+                    "{:?}",
+                    l.reason()
+                );
+                self.corrupt.push(*l.ctx());
+            }
+        }
+        let mut a = Analyzer::new();
+        let mut buf = MarkBuf::new(4096);
+        let mut e = Events::default();
+        let mut au = |ctx: u32, nals: &[&[u8]], e: &mut Events| {
+            a.start_au(ts(), ctx);
+            for nal in nals {
+                let pos = append_data(&mut buf, nal);
+                a.push_nal(&buf, pos, nal.len()).unwrap();
+                a.stream(&buf, e);
+            }
+            a.finish_au(&buf, &ctx, e);
+        };
+        au(0, &[&vps, &sps, &pps, IDR], &mut e);
+        au(1, &[UNKNOWN_PPS], &mut e);
+        au(2, &[TRUNCATED], &mut e);
+        au(3, &[TRAIL], &mut e);
+        assert_eq!(e.ends, [0, 3]);
+        assert_eq!(e.corrupt, [1, 2]);
+        assert_eq!(e.starts, 2, "corrupt access units don't start frames");
+
+        // A corrupt access unit's parameter sets take effect at the next slice.
+        let mut sps_c = sps.clone();
+        sps_c[17] = 0x5a; // general_level_idc
+        au(4, &[&sps_c, UNKNOWN_PPS], &mut e);
+        assert_eq!(e.corrupt, [1, 2, 4]);
+        au(5, &[TRAIL], &mut e);
+        assert_eq!(e.ends, [0, 3, 5]);
+        let sps_now = a.parameters().unwrap().parameter_sets().nth(1).unwrap();
+        assert_eq!(sps_now, &sps_c[..]);
+    }
+
+    /// A slice whose PPS names an SPS that isn't known, before any
+    /// parameters are in effect, is corrupt. (This used to panic: the
+    /// parameter sets were complete with SPS 0 active, but activating SPS 12
+    /// for the slice failed.)
+    #[test]
+    fn pps_with_unknown_sps() {
+        fn hex(s: &str) -> Vec<u8> {
+            hex::decode(s).unwrap()
+        }
+        let vps = hex("40010c01ffff016000000300b0000003000003005aac0c00000302540000030032a8");
+        let sps = hex(
+            "420101016000000300b0000003000003005aa0058201e1636b92452fcdc14181410000030001000003000ca1",
+        );
+        let pps0 = hex("44018dc000030032a8"); // PPS 0, naming SPS 12.
+        let pps6 = hex("44013f0d3e8d03b310"); // PPS 6, naming SPS 0.
+        const IDR: &[u8] = b"\x26\x01\xafidr";
+
+        #[derive(Default)]
+        struct Events {
+            ends: usize,
+            corrupt: usize,
+        }
+        impl VideoHandler<u32> for Events {
+            fn frame_start(&mut self, _: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                Accumulate::No
+            }
+            fn frame_end(&mut self, _: &mut VideoFrameEnd<'_, u32>) {
+                self.ends += 1;
+            }
+            fn loss(&mut self, l: &Loss<'_, u32>) {
+                assert!(
+                    matches!(l.reason(), LossReason::Corrupt(_)),
+                    "{:?}",
+                    l.reason()
+                );
+                self.corrupt += 1;
+            }
+        }
+        let mut a = Analyzer::new();
+        let mut buf = MarkBuf::new(4096);
+        let mut e = Events::default();
+        for set in [&vps, &sps, &pps0, &pps6] {
+            a.push_parameter_set(set).unwrap();
+        }
+        a.start_au(ts(), 0);
+        let pos = append_data(&mut buf, IDR);
+        a.push_nal(&buf, pos, IDR.len()).unwrap();
+        a.finish_au(&buf, &0, &mut e);
+        assert_eq!((e.ends, e.corrupt), (0, 1));
+        assert!(a.parameters().is_none());
+    }
+
     /// A parameter set takes effect at the first slice that follows it,
     /// whether out-of-band, after an earlier access unit's first slice, or in
     /// an access unit without slices.
@@ -1515,8 +1689,10 @@ mod tests {
         let mut sps_c = sps_a.clone();
         assert_eq!(sps_c[17], 0x3f); // general_level_idc
         sps_c[17] = 0x5a;
-        const IDR: &[u8] = b"\x26\x01\x80idr"; // IDR_W_RADL.
-        const TRAIL: &[u8] = b"\x02\x01\x80t"; // TRAIL_R.
+        // Slice segment headers valid for this SPS and PPS, through their
+        // references; see `crate::codec::h265::nal::SliceParams::parse_refs`.
+        const IDR: &[u8] = b"\x26\x01\xaeidr"; // IDR_W_RADL.
+        const TRAIL: &[u8] = b"\x02\x01\xd8\x06t"; // TRAIL_R.
 
         /// Records `(has_new_parameters, SPS)` at the start and end of each
         /// frame, streaming.
@@ -1612,7 +1788,8 @@ mod tests {
         assert_eq!(e.0, [], "parameter sets alone don't start a frame");
 
         // An IDR slice, arriving in three fragments.
-        const IDR: &[u8] = b"\x26\x01\x80idr slice data";
+        // A slice segment header valid for this SPS and PPS, then data.
+        const IDR: &[u8] = b"\x26\x01\xaeidr slice data";
         let (f1, rest) = IDR.split_at(2 + 3);
         let (f2, f3) = rest.split_at(4);
         let (hdr, f1_body) = f1.split_at(2);
@@ -1657,7 +1834,7 @@ mod tests {
         e.0.clear();
 
         // A large slice via `push_nal` is delivered in one chunk.
-        let mut big = b"\x02\x01\x80".to_vec();
+        let mut big = b"\x02\x01\xd8\x06".to_vec();
         big.extend((0..600_000).map(|i| (i % 251) as u8 | 1));
         a.start_au(ts(), 1);
         let pos = append_data(&mut buf, &big);
