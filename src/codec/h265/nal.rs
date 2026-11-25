@@ -294,6 +294,12 @@ pub struct Sps {
     bit_depth_chroma_minus8: u8,
     short_term_pic_ref_sets: Vec<ShortTermRefPicSet>,
     vui: Option<VuiParameters>,
+    separate_colour_plane_flag: bool,
+    log2_max_pic_order_cnt_lsb: u8,
+
+    /// `(lt_ref_pic_poc_lsb_sps, used_by_curr_pic_lt_sps_flag)` for each
+    /// candidate long-term reference picture, if `long_term_ref_pics_present_flag`.
+    long_term_ref_pics_sps: Option<Vec<(u32, bool)>>,
 }
 
 impl Sps {
@@ -315,7 +321,8 @@ impl Sps {
             return Err(Error("chroma_format_idc must be in [0, 3]".to_owned()));
         }
         let chroma_format_idc = chroma_format_idc as u8;
-        let _ = chroma_format_idc == 3 && r.read_bit("separate_colour_plane_flag")?;
+        let separate_colour_plane_flag =
+            chroma_format_idc == 3 && r.read_bit("separate_colour_plane_flag")?;
         let pic_width_in_luma_samples = r.read_ue("pic_width_in_luma_samples")?;
         let pic_height_in_luma_samples = r.read_ue("pic_height_in_luma_samples")?;
         let conformance_window = if r.read_bit("conformance_window_flag")? {
@@ -401,20 +408,31 @@ impl Sps {
         }
         let mut short_term_pic_ref_sets = Vec::with_capacity(to_usize(num_short_term_ref_pic_sets));
         for _ in 0..num_short_term_ref_pic_sets as usize {
-            let next = ShortTermRefPicSet::from_bits(&mut r, short_term_pic_ref_sets.last())?;
+            let next =
+                ShortTermRefPicSet::from_bits::<_, Error>(&mut r, &short_term_pic_ref_sets, false)?;
             short_term_pic_ref_sets.push(next);
         }
         let long_term_ref_pics_present_flag = r.read_bit("long_term_ref_pics_present_flag")?;
-        if long_term_ref_pics_present_flag {
+        let long_term_ref_pics_sps = if long_term_ref_pics_present_flag {
             let num_long_term_ref_pics_sps = r.read_ue("num_long_term_ref_pics_sps")?;
+            if num_long_term_ref_pics_sps > 32 {
+                return Err(Error(
+                    "num_long_term_ref_pics_sps must be in [0, 32]".to_owned(),
+                ));
+            }
+            let mut v = Vec::with_capacity(to_usize(num_long_term_ref_pics_sps));
             for _i in 0..num_long_term_ref_pics_sps {
-                r.skip(
+                let lsb = r.read_var(
                     log2_max_pic_order_cnt_lsb_minus4 + 4,
                     "lt_ref_pic_poc_lsb_sps",
                 )?;
-                let _used_by_curr_pic_lt_sps_flag = r.read_bit("used_by_curr_pic_lt_sps_flag")?;
+                let used = r.read_bit("used_by_curr_pic_lt_sps_flag")?;
+                v.push((lsb, used));
             }
-        }
+            Some(v)
+        } else {
+            None
+        };
         let _ = r.read_bit("sps_temporal_mvp_enabled_flag")?;
         let _ = r.read_bit("strong_intra_smoothing_enabled_flag")?;
         let vui = if r.read_bit("vui_parameters_present_flag")? {
@@ -501,6 +519,9 @@ impl Sps {
             bit_depth_chroma_minus8,
             short_term_pic_ref_sets,
             vui,
+            separate_colour_plane_flag,
+            log2_max_pic_order_cnt_lsb: (log2_max_pic_order_cnt_lsb_minus4 + 4) as u8,
+            long_term_ref_pics_sps,
         })
     }
 
@@ -776,6 +797,8 @@ impl ProfileTierLevel {
 pub struct Pps {
     tiles_enabled_flag: bool,
     entropy_coding_sync_enabled_flag: bool,
+    output_flag_present_flag: bool,
+    num_extra_slice_header_bits: u8,
 }
 
 impl Pps {
@@ -784,8 +807,8 @@ impl Pps {
         let _pps_seq_parameter_set_id = r.read_ue("pps_seq_parameter_set_id")?;
         let _dependent_slice_segments_enabled_flag =
             r.read_bit("dependent_slice_segments_enabled_flag")?;
-        let _output_flag_present_flag = r.read_bit("output_flag_present_flag")?;
-        let _num_extra_slice_header_bits: u8 = r.read::<3, _>("num_extra_slice_header_bits")?;
+        let output_flag_present_flag = r.read_bit("output_flag_present_flag")?;
+        let num_extra_slice_header_bits: u8 = r.read::<3, _>("num_extra_slice_header_bits")?;
         let _sign_data_hiding_enabled_flag = r.read_bit("sign_data_hiding_enabled_flag")?;
         let _cabac_init_present_flag = r.read_bit("cabac_init_present_flag")?;
         let _num_ref_idx_l0_default_active_minus1 =
@@ -875,6 +898,8 @@ impl Pps {
         Ok(Self {
             tiles_enabled_flag,
             entropy_coding_sync_enabled_flag,
+            output_flag_present_flag,
+            num_extra_slice_header_bits,
         })
     }
 
@@ -884,6 +909,202 @@ impl Pps {
 
     pub(crate) fn tiles_enabled_flag(&self) -> bool {
         self.tiles_enabled_flag
+    }
+}
+
+/// The SPS and PPS fields needed to parse a slice segment header's
+/// references.
+#[derive(Clone, Debug)]
+pub(crate) struct SliceParams {
+    separate_colour_plane_flag: bool,
+    log2_max_pic_order_cnt_lsb: u8,
+    short_term_ref_pic_sets: Vec<ShortTermRefPicSet>,
+    long_term_ref_pics_sps: Option<Vec<(u32, bool)>>,
+    output_flag_present_flag: bool,
+    num_extra_slice_header_bits: u8,
+}
+
+/// The most long-term reference pictures a slice may list. H.265 limits
+/// `num_long_term_sps + num_long_term_pics` by the DPB size, at most 16.
+const MAX_LONG_TERM_REF_PICS: usize = 16;
+
+/// A long-term reference picture listed in a slice segment header.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LongTermRef {
+    /// `PocLsbLt`.
+    pub(crate) poc_lsb: u32,
+
+    /// `UsedByCurrPicLt`.
+    pub(crate) used: bool,
+
+    /// `DeltaPocMsbCycleLt`, if `delta_poc_msb_present_flag`.
+    pub(crate) delta_poc_msb_cycle: Option<u32>,
+}
+
+/// A picture's references, from its first slice segment header (H.265
+/// section 7.3.6.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SliceRefs {
+    /// `slice_pic_order_cnt_lsb`, or 0 for an IDR picture.
+    pub(crate) pic_order_cnt_lsb: u32,
+
+    /// The short-term RPS; empty for an IDR picture.
+    pub(crate) short_term: ShortTermRefPicSet,
+    num_long_term: u8,
+    long_term: [LongTermRef; MAX_LONG_TERM_REF_PICS],
+}
+
+/// An error parsing a slice segment header.
+#[derive(Debug)]
+pub(crate) enum SliceError {
+    /// The NAL unit is incomplete, and the header continues past what has
+    /// arrived: [`std::io::ErrorKind::WouldBlock`] from the reader.
+    Incomplete,
+
+    Invalid(Error),
+}
+
+impl From<BitReaderError> for SliceError {
+    fn from(e: BitReaderError) -> Self {
+        match &e {
+            BitReaderError::ReaderError(_, io) if io.kind() == std::io::ErrorKind::WouldBlock => {
+                SliceError::Incomplete
+            }
+            _ => SliceError::Invalid(e.into()),
+        }
+    }
+}
+
+impl From<Error> for SliceError {
+    fn from(e: Error) -> Self {
+        SliceError::Invalid(e)
+    }
+}
+
+/// Returns `Ceil(Log2(n))`.
+fn ceil_log2(n: usize) -> u32 {
+    usize::BITS - (n.max(1) - 1).leading_zeros()
+}
+
+impl SliceParams {
+    pub(crate) fn new(sps: &Sps, pps: &Pps) -> Self {
+        Self {
+            separate_colour_plane_flag: sps.separate_colour_plane_flag,
+            log2_max_pic_order_cnt_lsb: sps.log2_max_pic_order_cnt_lsb,
+            short_term_ref_pic_sets: sps.short_term_pic_ref_sets.clone(),
+            long_term_ref_pics_sps: sps.long_term_ref_pics_sps.clone(),
+            output_flag_present_flag: pps.output_flag_present_flag,
+            num_extra_slice_header_bits: pps.num_extra_slice_header_bits,
+        }
+    }
+
+    /// Parses a slice segment header through its long-term references.
+    ///
+    /// Returns `None` if this isn't the picture's first slice segment.
+    pub(crate) fn parse_refs<R: BitRead>(
+        &self,
+        hdr: Header,
+        mut r: R,
+    ) -> Result<Option<SliceRefs>, SliceError> {
+        let t = u8::from(hdr.unit_type());
+        if !r.read_bit("first_slice_segment_in_pic_flag")? {
+            return Ok(None);
+        }
+        if (16..=23).contains(&t) {
+            r.skip(1, "no_output_of_prior_pics_flag")?;
+        }
+        let _ = r.read_ue("slice_pic_parameter_set_id")?;
+        // The first slice segment has no `dependent_slice_segment_flag` or
+        // `slice_segment_address`.
+        r.skip(
+            u32::from(self.num_extra_slice_header_bits),
+            "slice_reserved_flag",
+        )?;
+        let _ = r.read_ue("slice_type")?;
+        if self.output_flag_present_flag {
+            r.skip(1, "pic_output_flag")?;
+        }
+        if self.separate_colour_plane_flag {
+            r.skip(2, "colour_plane_id")?;
+        }
+        let mut out = SliceRefs {
+            pic_order_cnt_lsb: 0,
+            short_term: ShortTermRefPicSet::explicit_empty(),
+            num_long_term: 0,
+            long_term: [LongTermRef::default(); MAX_LONG_TERM_REF_PICS],
+        };
+        if matches!(hdr.unit_type(), UnitType::IdrWRadl | UnitType::IdrNLp) {
+            return Ok(Some(out));
+        }
+        let log2_max_lsb = u32::from(self.log2_max_pic_order_cnt_lsb);
+        out.pic_order_cnt_lsb = r.read_var(log2_max_lsb, "slice_pic_order_cnt_lsb")?;
+        let candidates = &self.short_term_ref_pic_sets[..];
+        out.short_term = if !r.read_bit("short_term_ref_pic_set_sps_flag")? {
+            ShortTermRefPicSet::from_bits::<_, SliceError>(&mut r, candidates, true)?
+        } else {
+            let idx: usize = if candidates.len() > 1 {
+                r.read_var::<u32>(ceil_log2(candidates.len()), "short_term_ref_pic_set_idx")?
+                    as usize
+            } else {
+                0
+            };
+            candidates
+                .get(idx)
+                .cloned()
+                .ok_or_else(|| Error("short_term_ref_pic_set_idx out of range".to_owned()))?
+        };
+        if let Some(lt_sps) = self.long_term_ref_pics_sps.as_deref() {
+            let num_long_term_sps = if lt_sps.is_empty() {
+                0
+            } else {
+                to_usize(r.read_ue("num_long_term_sps")?)
+            };
+            if num_long_term_sps > lt_sps.len() {
+                return Err(Error("num_long_term_sps out of range".to_owned()).into());
+            }
+            let num_long_term_pics = to_usize(r.read_ue("num_long_term_pics")?);
+            let total = num_long_term_sps.saturating_add(num_long_term_pics);
+            if total > MAX_LONG_TERM_REF_PICS {
+                return Err(Error("too many long-term reference pictures".to_owned()).into());
+            }
+            let mut cycle = 0u32;
+            for (i, out) in out.long_term[..total].iter_mut().enumerate() {
+                let (poc_lsb, used) = if i < num_long_term_sps {
+                    let idx: usize = if lt_sps.len() > 1 {
+                        r.read_var::<u32>(ceil_log2(lt_sps.len()), "lt_idx_sps")? as usize
+                    } else {
+                        0
+                    };
+                    *lt_sps
+                        .get(idx)
+                        .ok_or_else(|| Error("lt_idx_sps out of range".to_owned()))?
+                } else {
+                    (
+                        r.read_var(log2_max_lsb, "poc_lsb_lt")?,
+                        r.read_bit("used_by_curr_pic_lt_flag")?,
+                    )
+                };
+                let present = r.read_bit("delta_poc_msb_present_flag")?;
+                let delta = if present {
+                    r.read_ue("delta_poc_msb_cycle_lt")?
+                } else {
+                    0
+                };
+                // H.265 (7-52).
+                cycle = if i == 0 || i == num_long_term_sps {
+                    delta
+                } else {
+                    cycle.saturating_add(delta)
+                };
+                *out = LongTermRef {
+                    poc_lsb,
+                    used,
+                    delta_poc_msb_cycle: present.then_some(cycle),
+                };
+            }
+            out.num_long_term = total as u8;
+        }
+        Ok(Some(out))
     }
 }
 
@@ -915,17 +1136,18 @@ impl ScalingListData {
 
 const MAX_SHORT_TERM_REF_PICS: usize = 16;
 
-/// Represents a `st_ref_pic_set` as in T.REC H.265 section 7.3.7: currently
-/// only the "candidate short-term RPS" variant as embedded in the SPS, not the
-/// variant embedded in the `slice_segment_header`.
-#[derive(Eq, PartialEq)]
+/// Represents a `st_ref_pic_set` as in T.REC H.265 section 7.3.7: either a
+/// "candidate short-term RPS" embedded in the SPS, or one embedded in the
+/// `slice_segment_header`.
+#[derive(Clone, Eq, PartialEq)]
 pub struct ShortTermRefPicSet {
     // delta_poc[0..num_negative_pics] represents DeltaPocS0.
     // delta_poc[num_negative_pics..num_negative_pics + num_positive_pics] represents DeltaPocS1.
     // DeltaPOCS0 values are always negative; DeltaPOCS1 values are always positive.
     delta_poc: [i32; MAX_SHORT_TERM_REF_PICS],
 
-    // UsedByCurrPicS0 and UsedByCurrPicS1 are not currently used/stored.
+    /// Bit `i` is `UsedByCurrPicS0` or `UsedByCurrPicS1` for `delta_poc[i]`.
+    used: u16,
 
     // num_negative_pics + num_positive_pics <= MAX_SHORT_TERM_REF_PICS
     num_negative_pics: u8,
@@ -933,153 +1155,172 @@ pub struct ShortTermRefPicSet {
 }
 
 impl ShortTermRefPicSet {
-    pub fn from_bits<R: BitRead>(
+    /// Parses `st_ref_pic_set(candidates.len())`.
+    ///
+    /// `candidates` are the SPS's sets parsed so far, or all of them if
+    /// `in_slice_header`.
+    ///
+    /// Generic over the error type so a slice segment header's parse can tell
+    /// an incomplete NAL from an invalid one; see [`SliceError`].
+    pub fn from_bits<R: BitRead, E: From<BitReaderError> + From<Error>>(
         r: &mut R,
-        prev: Option<&ShortTermRefPicSet>,
-    ) -> Result<Self, Error> {
-        // TODO: use `let_chains` after they're stable.
-        // <https://github.com/rust-lang/rust/pull/132833>
+        candidates: &[ShortTermRefPicSet],
+        in_slice_header: bool,
+    ) -> Result<Self, E> {
         let inter_ref_pic_set_prediction_flag =
-            prev.is_some() && r.read_bit("inter_ref_pic_set_prediction_flag")?;
-        if inter_ref_pic_set_prediction_flag {
-            // Note: currently this supports the `st_ref_pic_set` embedded in
-            // the `sps` only; the `slice_segment_header` variant is not
-            // supported. Thus, it's assumed that `RefRpsIdx` refers to `prev`,
-            // and there's no `delta_idx_minus1` to read.
-            let ref_rps =
-                prev.expect("`inter_ref_pic_set_prediction_flag` implies `prev.is_some()`");
-            let num_ref_rps_delta_pocs =
-                to_usize(ref_rps.num_negative_pics + ref_rps.num_positive_pics);
-            let delta_rps_sign = r.read_bit("delta_rps_sign")?;
-            let abs_delta_rps_minus1 = r.read_ue("abs_delta_rps_minus1")?;
-            if abs_delta_rps_minus1 >= 1 << 15 {
-                return Err(Error(
-                    "abs_delta_rps_minus1 must be in [0, 2^15 - 1]".to_owned(),
-                ));
-            }
-            let delta_rps = (1 - 2 * i32::from(delta_rps_sign)) * (abs_delta_rps_minus1 as i32 + 1);
-
-            // "When use_delta_flag[ j ] is not present, its value is inferred to be equal to 1."
-            let mut use_delta_flag = [true; { MAX_SHORT_TERM_REF_PICS + 1 }];
-            for f in use_delta_flag.iter_mut().take(num_ref_rps_delta_pocs + 1) {
-                let used_by_curr_pic_flag = r.read_bit("used_by_curr_pic_flag")?;
-                if !used_by_curr_pic_flag {
-                    *f = r.read_bit("use_delta_flag")?;
-                }
-            }
-
-            // See H.265 (7-61)
-            let mut delta_poc = [0; MAX_SHORT_TERM_REF_PICS];
-            let mut num_negative_pics = 0;
-            let (ref_rps_delta_poc_s0, ref_rps_delta_poc_s1) = ref_rps.delta_pocs();
-            for (j, &d) in ref_rps_delta_poc_s1.iter().enumerate().rev() {
-                let dpoc = d + delta_rps;
-                if dpoc < 0 && use_delta_flag[ref_rps.num_negative_pics as usize + j] {
-                    delta_poc[num_negative_pics] = dpoc;
-                    num_negative_pics += 1;
-                }
-            }
-            if delta_rps < 0 && use_delta_flag[num_ref_rps_delta_pocs] {
-                if num_negative_pics == MAX_SHORT_TERM_REF_PICS {
-                    return Err(Error(format!(
-                        "num_negative_pics must be less than {MAX_SHORT_TERM_REF_PICS}"
-                    )));
-                }
-                delta_poc[num_negative_pics] = delta_rps;
-                num_negative_pics += 1;
-            }
-            for (j, &d) in ref_rps_delta_poc_s0.iter().enumerate() {
-                let dpoc = d + delta_rps;
-                if dpoc < 0 && use_delta_flag[j] {
-                    if num_negative_pics == MAX_SHORT_TERM_REF_PICS {
-                        return Err(Error(format!(
-                            "num_negative_pics must be less than {MAX_SHORT_TERM_REF_PICS}"
-                        )));
-                    }
-                    delta_poc[num_negative_pics] = dpoc;
-                    num_negative_pics += 1;
-                }
-            }
-            let max_positive_pics = MAX_SHORT_TERM_REF_PICS - num_negative_pics;
-            let delta_poc_s1 = &mut delta_poc[num_negative_pics..];
-            let mut num_positive_pics = 0;
-            for (j, &d) in ref_rps_delta_poc_s0.iter().enumerate().rev() {
-                let dpoc = d + delta_rps;
-                if dpoc > 0 && use_delta_flag[j] {
-                    if num_positive_pics == max_positive_pics {
-                        return Err(Error(format!(
-                            "NumDeltaPocs must be less than or equal to {MAX_SHORT_TERM_REF_PICS}"
-                        )));
-                    }
-                    delta_poc_s1[num_positive_pics] = dpoc;
-                    num_positive_pics += 1;
-                }
-            }
-            if delta_rps > 0 && use_delta_flag[num_ref_rps_delta_pocs] {
-                if num_positive_pics == max_positive_pics {
-                    return Err(Error(format!(
-                        "NumDeltaPocs must be less than or equal to {MAX_SHORT_TERM_REF_PICS}"
-                    )));
-                }
-                delta_poc_s1[num_positive_pics] = delta_rps;
-                num_positive_pics += 1;
-            }
-            for (j, &d) in ref_rps_delta_poc_s1.iter().enumerate() {
-                let dpoc = d + delta_rps;
-                if dpoc > 0 && use_delta_flag[to_usize(ref_rps.num_negative_pics) + j] {
-                    if num_positive_pics == max_positive_pics {
-                        return Err(Error(format!(
-                            "NumDeltaPocs must be less than or equal to {MAX_SHORT_TERM_REF_PICS}"
-                        )));
-                    }
-                    delta_poc_s1[num_positive_pics] = dpoc;
-                    num_positive_pics += 1;
-                }
-            }
-            Ok(Self {
-                delta_poc,
-                num_negative_pics: num_negative_pics as u8,
-                num_positive_pics: num_positive_pics as u8,
-            })
+            !candidates.is_empty() && r.read_bit("inter_ref_pic_set_prediction_flag")?;
+        if !inter_ref_pic_set_prediction_flag {
+            return Self::explicit_from_bits(r);
+        }
+        let delta_idx_minus1 = if in_slice_header {
+            r.read_ue("delta_idx_minus1")?
         } else {
-            let num_negative_pics = r.read_ue("num_negative_pics")?;
-            let num_positive_pics = r.read_ue("num_positive_pics")?;
-            let num_delta_pocs = num_negative_pics.saturating_add(num_positive_pics);
-            if to_usize(num_delta_pocs) > MAX_SHORT_TERM_REF_PICS {
+            0
+        };
+        let ref_rps = usize::try_from(delta_idx_minus1)
+            .ok()
+            .and_then(|d| candidates.len().checked_sub(d + 1))
+            .map(|i| &candidates[i])
+            .ok_or_else(|| E::from(Error("delta_idx_minus1 out of range".to_owned())))?;
+        let num_ref_rps_delta_pocs =
+            to_usize(ref_rps.num_negative_pics + ref_rps.num_positive_pics);
+        let delta_rps_sign = r.read_bit("delta_rps_sign")?;
+        let abs_delta_rps_minus1 = r.read_ue("abs_delta_rps_minus1")?;
+        if abs_delta_rps_minus1 >= 1 << 15 {
+            return Err(Error("abs_delta_rps_minus1 must be in [0, 2^15 - 1]".to_owned()).into());
+        }
+        let delta_rps = (1 - 2 * i32::from(delta_rps_sign)) * (abs_delta_rps_minus1 as i32 + 1);
+
+        // "When use_delta_flag[ j ] is not present, its value is inferred to be equal to 1."
+        let mut used_by_curr_pic_flag = [false; { MAX_SHORT_TERM_REF_PICS + 1 }];
+        let mut use_delta_flag = [true; { MAX_SHORT_TERM_REF_PICS + 1 }];
+        for j in 0..=num_ref_rps_delta_pocs {
+            used_by_curr_pic_flag[j] = r.read_bit("used_by_curr_pic_flag")?;
+            if !used_by_curr_pic_flag[j] {
+                use_delta_flag[j] = r.read_bit("use_delta_flag")?;
+            }
+        }
+
+        // See H.265 (7-61) and (7-62).
+        let mut out = Self {
+            delta_poc: [0; MAX_SHORT_TERM_REF_PICS],
+            used: 0,
+            num_negative_pics: 0,
+            num_positive_pics: 0,
+        };
+        let mut n = 0;
+        let push = |out: &mut Self, n: &mut usize, dpoc: i32, used: bool| -> Result<(), Error> {
+            if *n == MAX_SHORT_TERM_REF_PICS {
                 return Err(Error(format!(
-                    "NumDeltaPocs must be in [0, {MAX_SHORT_TERM_REF_PICS}]"
+                    "NumDeltaPocs must be at most {MAX_SHORT_TERM_REF_PICS}"
                 )));
             }
-            let mut delta_poc = [0; MAX_SHORT_TERM_REF_PICS];
-            let (delta_poc_s0, delta_poc_s1) = delta_poc.split_at_mut(to_usize(num_negative_pics));
-            let delta_poc_s1 = &mut delta_poc_s1[0..to_usize(num_positive_pics)];
-            let mut dpoc = 0;
-
-            let read_delta_poc = |r: &mut R, label: &'static str| -> Result<i32, Error> {
-                let v = r.read_ue(label)?;
-                if v >= 1 << 15 {
-                    return Err(Error(format!("{label} must be in [0, 2^15 - 1]")));
-                }
-                Ok(v as i32 + 1)
-            };
-
-            for d in delta_poc_s0.iter_mut() {
-                dpoc -= read_delta_poc(r, "delta_poc_s0_minus1")?; // apply H.265 (7-67) / (7-69)
-                *d = dpoc;
-                let _ = r.read_bit("used_by_curr_pic_s0_flag")?;
+            out.delta_poc[*n] = dpoc;
+            if used {
+                out.used |= 1 << *n;
             }
-            dpoc = 0;
-            for d in delta_poc_s1.iter_mut() {
-                dpoc += read_delta_poc(r, "delta_poc_s1_minus1")?; // apply H.265 (7-68) / (7-70)
-                *d = dpoc;
-                let _ = r.read_bit("used_by_curr_pic_s1_flag")?;
+            *n += 1;
+            Ok(())
+        };
+        let (ref_s0, ref_s1) = ref_rps.delta_pocs();
+        let ref_neg = to_usize(ref_rps.num_negative_pics);
+        for (j, &d) in ref_s1.iter().enumerate().rev() {
+            let dpoc = d + delta_rps;
+            if dpoc < 0 && use_delta_flag[ref_neg + j] {
+                push(&mut out, &mut n, dpoc, used_by_curr_pic_flag[ref_neg + j])?;
             }
-            Ok(Self {
-                delta_poc,
-                num_negative_pics: num_negative_pics as u8,
-                num_positive_pics: num_positive_pics as u8,
-            })
         }
+        if delta_rps < 0 && use_delta_flag[num_ref_rps_delta_pocs] {
+            push(
+                &mut out,
+                &mut n,
+                delta_rps,
+                used_by_curr_pic_flag[num_ref_rps_delta_pocs],
+            )?;
+        }
+        for (j, &d) in ref_s0.iter().enumerate() {
+            let dpoc = d + delta_rps;
+            if dpoc < 0 && use_delta_flag[j] {
+                push(&mut out, &mut n, dpoc, used_by_curr_pic_flag[j])?;
+            }
+        }
+        let num_negative_pics = n;
+        for (j, &d) in ref_s0.iter().enumerate().rev() {
+            let dpoc = d + delta_rps;
+            if dpoc > 0 && use_delta_flag[j] {
+                push(&mut out, &mut n, dpoc, used_by_curr_pic_flag[j])?;
+            }
+        }
+        if delta_rps > 0 && use_delta_flag[num_ref_rps_delta_pocs] {
+            push(
+                &mut out,
+                &mut n,
+                delta_rps,
+                used_by_curr_pic_flag[num_ref_rps_delta_pocs],
+            )?;
+        }
+        for (j, &d) in ref_s1.iter().enumerate() {
+            let dpoc = d + delta_rps;
+            if dpoc > 0 && use_delta_flag[ref_neg + j] {
+                push(&mut out, &mut n, dpoc, used_by_curr_pic_flag[ref_neg + j])?;
+            }
+        }
+        out.num_negative_pics = num_negative_pics as u8;
+        out.num_positive_pics = (n - num_negative_pics) as u8;
+        Ok(out)
+    }
+
+    fn explicit_empty() -> Self {
+        Self {
+            delta_poc: [0; MAX_SHORT_TERM_REF_PICS],
+            used: 0,
+            num_negative_pics: 0,
+            num_positive_pics: 0,
+        }
+    }
+
+    fn explicit_from_bits<R: BitRead, E: From<BitReaderError> + From<Error>>(
+        r: &mut R,
+    ) -> Result<Self, E> {
+        let num_negative_pics = r.read_ue("num_negative_pics")?;
+        let num_positive_pics = r.read_ue("num_positive_pics")?;
+        let num_delta_pocs = num_negative_pics.saturating_add(num_positive_pics);
+        if to_usize(num_delta_pocs) > MAX_SHORT_TERM_REF_PICS {
+            return Err(Error(format!(
+                "NumDeltaPocs must be in [0, {MAX_SHORT_TERM_REF_PICS}]"
+            ))
+            .into());
+        }
+        let mut out = Self {
+            delta_poc: [0; MAX_SHORT_TERM_REF_PICS],
+            used: 0,
+            num_negative_pics: num_negative_pics as u8,
+            num_positive_pics: num_positive_pics as u8,
+        };
+        let read_delta_poc = |r: &mut R, label: &'static str| -> Result<i32, E> {
+            let v = r.read_ue(label)?;
+            if v >= 1 << 15 {
+                return Err(Error(format!("{label} must be in [0, 2^15 - 1]")).into());
+            }
+            Ok(v as i32 + 1)
+        };
+        let mut dpoc = 0;
+        for i in 0..to_usize(num_negative_pics) {
+            dpoc -= read_delta_poc(r, "delta_poc_s0_minus1")?; // apply H.265 (7-67) / (7-69)
+            out.delta_poc[i] = dpoc;
+            if r.read_bit("used_by_curr_pic_s0_flag")? {
+                out.used |= 1 << i;
+            }
+        }
+        dpoc = 0;
+        for i in to_usize(num_negative_pics)..to_usize(num_delta_pocs) {
+            dpoc += read_delta_poc(r, "delta_poc_s1_minus1")?; // apply H.265 (7-68) / (7-70)
+            out.delta_poc[i] = dpoc;
+            if r.read_bit("used_by_curr_pic_s1_flag")? {
+                out.used |= 1 << i;
+            }
+        }
+        Ok(out)
     }
 
     /// Returns `(DeltaPocS0, DeltaPocS1)`.
@@ -1090,15 +1331,19 @@ impl ShortTermRefPicSet {
     }
 
     #[cfg(test)]
-    fn from_delta_pocs(s0: &[i32], s1: &[i32]) -> Self {
+    fn from_delta_pocs(s0: &[(i32, bool)], s1: &[(i32, bool)]) -> Self {
         debug_assert!(s0.len() + s1.len() <= MAX_SHORT_TERM_REF_PICS);
         let mut delta_poc = [0; MAX_SHORT_TERM_REF_PICS];
-        let (delta_poc_s0, delta_poc_s1) = delta_poc.split_at_mut(s0.len());
-        let delta_poc_s1 = &mut delta_poc_s1[0..s1.len()];
-        delta_poc_s0.copy_from_slice(s0);
-        delta_poc_s1.copy_from_slice(s1);
+        let mut used = 0;
+        for (i, &(d, u)) in s0.iter().chain(s1).enumerate() {
+            delta_poc[i] = d;
+            if u {
+                used |= 1 << i;
+            }
+        }
         Self {
             delta_poc,
+            used,
             num_negative_pics: s0.len() as u8,
             num_positive_pics: s1.len() as u8,
         }
@@ -1111,6 +1356,7 @@ impl std::fmt::Debug for ShortTermRefPicSet {
         f.debug_struct("ShortTermRefPicSet")
             .field("delta_poc_s0", &s0)
             .field("delta_poc_s1", &s1)
+            .field("used", &format_args!("{:#b}", self.used))
             .finish()
     }
 }
@@ -1575,8 +1821,8 @@ mod tests {
         assert_eq!(
             &sps.short_term_pic_ref_sets,
             &[
-                ShortTermRefPicSet::from_delta_pocs(&[-1], &[]),
-                ShortTermRefPicSet::from_delta_pocs(&[-1], &[]),
+                ShortTermRefPicSet::from_delta_pocs(&[(-1, true)], &[]),
+                ShortTermRefPicSet::from_delta_pocs(&[(-1, true)], &[]),
                 ShortTermRefPicSet::from_delta_pocs(&[], &[]),
             ]
         );

@@ -775,10 +775,15 @@ pub(super) fn set_matches<'c>(
 ///
 /// Wrap in [`h264_reader::rbsp::ByteReader`] to read the RBSP. The pieces
 /// exclude the NAL header, so use `ByteReader::without_skip`.
+///
+/// Like [`h264_reader::nal::RefNalReader`], it returns
+/// [`std::io::ErrorKind::WouldBlock`] on reaching the end of an incomplete NAL,
+/// so a parser can tell "not yet" from "ends early".
 #[derive(Clone)]
 pub(super) struct PiecesReader<'a> {
     buf: &'a MarkBuf,
     pieces: &'a [BufRange],
+    complete: bool,
     cur: &'a [u8],
 
     /// The second half of the current piece, if it wraps around the ring buffer.
@@ -786,10 +791,12 @@ pub(super) struct PiecesReader<'a> {
 }
 
 impl<'a> PiecesReader<'a> {
-    pub(super) fn new(buf: &'a MarkBuf, pieces: &'a [BufRange]) -> Self {
+    /// `complete` says whether `pieces` are all of the NAL.
+    pub(super) fn new(buf: &'a MarkBuf, pieces: &'a [BufRange], complete: bool) -> Self {
         Self {
             buf,
             pieces,
+            complete,
             cur: &[],
             next: &[],
         }
@@ -819,6 +826,11 @@ impl std::io::BufRead for PiecesReader<'_> {
                     .split(piece.pos, crate::to_usize(piece.len))
                     .slices();
                 self.pieces = rest;
+            } else if !self.complete {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "reached end of partially-buffered NAL",
+                ));
             } else {
                 break;
             }
@@ -1348,6 +1360,33 @@ mod tests {
         assert!(r.is_err(), "data from another buffer should panic");
     }
 
+    /// Tests that [`PiecesReader`] returns `WouldBlock` at the end of an
+    /// incomplete NAL, and EOF at the end of a complete one.
+    #[cfg(any(feature = "h264", feature = "h265"))]
+    #[test]
+    fn pieces_reader_incomplete() {
+        use std::io::{BufRead as _, Read as _};
+        let mut buf = MarkBuf::new(16);
+        buf.extend(b"abcd");
+        buf.advance_unparsed(4);
+        let pieces = [BufRange { pos: 0, len: 2 }, BufRange { pos: 2, len: 2 }];
+        let mut r = PiecesReader::new(&buf, &pieces, false);
+        let mut out = [0; 4];
+        r.read_exact(&mut out).unwrap();
+        assert_eq!(&out, b"abcd");
+        assert_eq!(
+            r.fill_buf().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            r.read(&mut out).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let mut r = PiecesReader::new(&buf, &pieces, true);
+        r.read_exact(&mut out).unwrap();
+        assert_eq!(r.read(&mut out).unwrap(), 0);
+    }
+
     /// Tests [`PiecesReader`] with a piece that wraps around the ring buffer
     /// and an `emulation_prevention_three_byte` split across pieces.
     #[cfg(any(feature = "h264", feature = "h265"))]
@@ -1367,7 +1406,7 @@ mod tests {
         );
         let pieces = [BufRange { pos: 6, len: 3 }, BufRange { pos: 9, len: 5 }];
         let mut rbsp = Vec::new();
-        h264_reader::rbsp::ByteReader::without_skip(PiecesReader::new(&buf, &pieces))
+        h264_reader::rbsp::ByteReader::without_skip(PiecesReader::new(&buf, &pieces, true))
             .read_to_end(&mut rbsp)
             .unwrap();
         assert_eq!(rbsp, b"\x01\x00\x00\x01\x02\x03\x04");

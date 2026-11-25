@@ -168,6 +168,10 @@ struct FrameMeta {
     /// Parameters set via [`VideoFrameStart::set_parameters`], to be
     /// committed (after any in-band `new_params`) when the frame ends.
     param_override: Option<ParametersOverride>,
+
+    /// True once the first slice segment header has been parsed (or found
+    /// unparseable) through its references.
+    pic_refs_parsed: bool,
 }
 
 impl FrameMeta {
@@ -211,6 +215,7 @@ impl Default for FrameMeta {
             first_vcl_starts_picture: None,
             last_nal_hdr: None,
             param_override: None,
+            pic_refs_parsed: false,
         }
     }
 }
@@ -760,6 +765,10 @@ impl<Ctx: Clone> Analyzer<Ctx> {
         } else {
             self.after_eos |= au.meta.eos_before_vcl;
         }
+        if au.meta.seen_vcl {
+            // The access unit is complete, so `NeedMoreData` is impossible.
+            let _ = view.parse_pic_refs(au, buf);
+        }
         if au.started.is_none() && !au.meta.seen_vcl {
             // No frame_start, so no frame_end is owed. The parameter sets
             // (`pending`, updated by this access unit's) take effect at the
@@ -928,6 +937,75 @@ impl AuView<'_> {
         au.scanned_nals = u32::try_from(self.nals.len()).expect("NAL count fits in u32");
     }
 
+    /// Returns the access unit's first VCL NAL's header and body pieces, and
+    /// whether it's complete.
+    ///
+    /// Only valid before the access unit has been trimmed.
+    fn first_slice_nal<Ctx>(&self, au: &AuState<Ctx>) -> Option<(nal::Header, &[BufRange], bool)> {
+        let mut piece_idx = 0;
+        for nal in self.nals {
+            let next_piece_idx = crate::to_usize(nal.next_piece_idx);
+            if is_vcl(nal.hdr) {
+                return Some((nal.hdr, &self.pieces[piece_idx..next_piece_idx], true));
+            }
+            piece_idx = next_piece_idx;
+        }
+        au.in_progress
+            .as_ref()
+            .map(|ip| ip.hdr)
+            .filter(|&hdr| is_vcl(hdr))
+            .map(|hdr| (hdr, &self.pieces[piece_idx..], false))
+    }
+
+    /// Parses the first slice segment header through the picture's POC and
+    /// references.
+    ///
+    /// Returns `Err(NeedMoreData)` if the slice segment is incomplete and
+    /// ends within the part of its header that's needed.
+    fn parse_pic_refs<Ctx>(
+        &self,
+        au: &mut AuState<Ctx>,
+        buf: &MarkBuf,
+    ) -> Result<(), NeedMoreData> {
+        if au.meta.pic_refs_parsed {
+            return Ok(());
+        }
+        if au.trimmed {
+            // Can't happen: trimming follows `frame_start`, which follows this.
+            au.meta.pic_refs_parsed = true;
+            return Ok(());
+        }
+        if let Some(np) = au.meta.new_params.as_mut()
+            && np.parsed.is_none()
+        {
+            np.parsed = self.parse_new_params(np).ok().flatten();
+        }
+        let params = au
+            .meta
+            .new_params
+            .as_ref()
+            .and_then(|np| np.parsed.as_ref())
+            .or(self.parameters.as_ref());
+        let (Some(params), Some((hdr, pieces, complete))) = (params, self.first_slice_nal(au))
+        else {
+            au.meta.pic_refs_parsed = true;
+            return Ok(());
+        };
+        let sp = &params.slice_params;
+        let r = h264_reader::rbsp::BitReader::new(h264_reader::rbsp::ByteReader::without_skip(
+            crate::codec::h26x::PiecesReader::new(buf, pieces, complete),
+        ));
+        match sp.parse_refs(hdr, r) {
+            Ok(_) => {} // `None` if not the first slice segment: missing its start.
+            Err(nal::SliceError::Incomplete) => return Err(NeedMoreData),
+            Err(nal::SliceError::Invalid(e)) => {
+                debug!(error = %e, "Unable to parse slice segment header")
+            }
+        }
+        au.meta.pic_refs_parsed = true;
+        Ok(())
+    }
+
     /// Parses new parameters, returning `None` if they're incomplete.
     fn parse_new_params(&self, np: &NewParams) -> Result<Option<InternalParameters>, String> {
         let old_ip = self.parameters.as_ref();
@@ -944,7 +1022,8 @@ impl AuView<'_> {
             .map_err(|e| e.to_string())
     }
 
-    /// Calls `frame_start` for a frame which is still in progress.
+    /// Calls `frame_start` for a frame which is still in progress, unless
+    /// its first slice segment header is incomplete.
     ///
     /// The frame's metadata so far is provisional. In particular, parameters
     /// are parsed but not committed to `parameters` until the frame ends.
@@ -972,6 +1051,9 @@ impl AuView<'_> {
                 &self.pieces[first_piece..],
                 buf,
             ));
+        }
+        if self.parse_pic_refs(au, buf).is_err() {
+            return; // try again once more of the slice segment header arrives.
         }
         let mut is_random_access_point = au.meta.is_random_access_point;
         let mut is_rasl = au.meta.is_rasl;
@@ -1044,6 +1126,9 @@ fn starts_sequence(t: nal::UnitType, after_eos: bool) -> bool {
         _ => false,
     }
 }
+
+/// Returned when the first slice segment header is incomplete.
+struct NeedMoreData;
 
 /// Logs information about each access unit.
 /// Currently, "bad" access units (violating certain specification rules)
@@ -1256,6 +1341,85 @@ mod tests {
         fn loss(&mut self, _: &Loss<'_, u32>) {
             self.losses += 1;
         }
+    }
+
+    /// Checks that `frame_start` waits only for the part of its first slice
+    /// segment header that's needed, not the whole NAL, and data is released
+    /// as it's delivered.
+    #[test]
+    fn frame_start_while_streaming_slice() {
+        fn hex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        let params = [
+            "40010c01ffff016000000300b00000030000030099bc0c0000030004000003007aa8",
+            "420101016000000300b00000030000030099a001502005f1634f92452fcdc14181410000030001000003001ea1",
+            "4401c0f2c68d03b240",
+        ];
+        let idr =
+            "2601af1378772b3636c4f4f4ffa2a3f49e005f58f8ffd3bc20d364ebb6e90201ee0926783ebb8f8d";
+        let refresh =
+            hex("0201d0000b400017085bc0f3eaec000a119f2f9261695f9001a12c0130615002161660e2f808db25");
+        let p2 =
+            hex("0201d000117400007085bcf3eaec000a119f2f9261695f9054024e10c918003c56301daa86774604");
+
+        #[derive(Default)]
+        struct H {
+            starts: usize,
+            ends: usize,
+        }
+        impl VideoHandler<u32> for H {
+            fn frame_start(&mut self, _: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                self.starts += 1;
+                Accumulate::No
+            }
+            fn frame_end(&mut self, _: &mut VideoFrameEnd<'_, u32>) {
+                self.ends += 1;
+            }
+        }
+
+        let mut a = Analyzer::new();
+        let mut h = H::default();
+        let mut buf = MarkBuf::new(4096);
+        a.start_au(ts(), 0);
+        for nal in params.iter().chain([&idr]) {
+            let nal = hex(nal);
+            let pos = append_data(&mut buf, &nal);
+            a.push_nal(&buf, pos, nal.len()).unwrap();
+        }
+        a.finish_au(&buf, &0, &mut h);
+        a.start_au(ts(), 1);
+        let pos = append_data(&mut buf, &refresh);
+        a.push_nal(&buf, pos, refresh.len()).unwrap();
+        a.finish_au(&buf, &1, &mut h);
+        assert_eq!((h.starts, h.ends), (2, 2));
+
+        // Stream the next slice a byte at a time.
+        a.start_au(ts(), 2);
+        let (hdr, body) = p2.split_at(2);
+        a.start_nal(hdr, &buf, buf.end(), 0).unwrap();
+        let mut started_after = None;
+        for (i, b) in body.iter().enumerate() {
+            let pos = append_data(&mut buf, std::slice::from_ref(b));
+            a.extend_nal(&buf, pos, 1).unwrap();
+            a.stream(&buf, &mut h);
+            if h.starts == 3 && started_after.is_none() {
+                started_after = Some(i + 1);
+                assert!(!a.has_mark(), "delivered data is released");
+            }
+        }
+        let started_after = started_after.expect("frame_start before the NAL ends");
+        assert!(
+            (2..body.len()).contains(&started_after),
+            "frame_start waits for the slice header, not the NAL: {started_after} of {}",
+            body.len()
+        );
+        a.finish_nal().unwrap();
+        a.finish_au(&buf, &2, &mut h);
+        assert_eq!((h.starts, h.ends), (3, 3));
     }
 
     /// Exercises the public interface as a non-RTP transport would, including

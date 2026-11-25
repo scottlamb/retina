@@ -669,6 +669,9 @@ struct InternalParameters {
     /// `sps_max_sub_layers_minus1 + 1`.
     max_sub_layers: u8,
 
+    /// For parsing slice segment headers' references.
+    slice_params: std::sync::Arc<nal::SliceParams>,
+
     /// If set via [`VideoFrameStart::set_parameters`], the in-band VPS, SPS,
     /// and PPS which were overridden. Parameter sets received later are
     /// compared against these to detect changes, so that a camera repeating
@@ -868,6 +871,7 @@ impl InternalParameters {
             pps_nal: pps_nal_b,
             seen_extra_trailing_data,
             max_sub_layers: sps.max_sub_layers(),
+            slice_params: std::sync::Arc::new(nal::SliceParams::new(&sps, &pps)),
             overridden: None,
         })
     }

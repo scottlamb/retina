@@ -1047,7 +1047,9 @@ impl AuView<'_> {
         let Some(ctx) = parameters.and_then(|p| p.slice_ctx.as_deref()) else {
             return Ok(None);
         };
-        let mut r = BitReader::new(ByteReader::without_skip(PiecesReader::new(buf, pieces)));
+        let mut r = BitReader::new(ByteReader::without_skip(PiecesReader::new(
+            buf, pieces, complete,
+        )));
         match SliceHeader::from_bits(ctx, &mut r, hdr, None) {
             Ok((sh, sps, _pps)) => Ok(Some(SliceInfo {
                 pic_order_cnt_lsb: match sh.pic_order_cnt_lsb {
@@ -1077,7 +1079,7 @@ impl AuView<'_> {
                 is_reference: hdr.nal_ref_idc() != 0,
             })),
             Err(SliceHeaderError::RbspError(BitReaderError::ReaderError(_, e)))
-                if !complete && e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                if e.kind() == std::io::ErrorKind::WouldBlock =>
             {
                 Err(NeedMoreData)
             }
@@ -1286,7 +1288,7 @@ fn needs_scan(hdr: NalHeader, meta: &FrameMeta) -> bool {
 fn recovery_point_sei(pieces: &[BufRange], buf: &MarkBuf) -> Option<RecoveryPoint> {
     use h264_reader::nal::sei::{HeaderType, SeiReader};
     use h264_reader::rbsp::ByteReader;
-    let rbsp = ByteReader::without_skip(PiecesReader::new(buf, pieces));
+    let rbsp = ByteReader::without_skip(PiecesReader::new(buf, pieces, true));
     let mut scratch = Vec::new();
     let mut r = SeiReader::from_rbsp_bytes(rbsp, &mut scratch);
     loop {
