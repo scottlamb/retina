@@ -13,7 +13,9 @@ use h264_reader::nal::{NalHeader, UnitType};
 use tracing::debug;
 
 use crate::buf::{BufRange, MarkBuf};
-use crate::codec::h26x::{NalAnalyzer as _, RbspEnd, TolerantBitReader};
+use crate::codec::h26x::{
+    KeyedSet, NalAnalyzer as _, RbspEnd, SetKey, SetKind, SetTable, TolerantBitReader,
+};
 use crate::codec::{AllPixelDimensions, LossReason, VideoHandler};
 use crate::inputs::Input as _;
 use crate::rtp::ReceivedPacketRef;
@@ -29,12 +31,7 @@ pub use analyzer::Analyzer;
 
 /// Returns parameters for the given SPS and PPS, in that order.
 pub(super) fn parameters_from_sets(sets: &[&[u8]]) -> Result<VideoParameters, super::Error> {
-    let &[sps, pps] = sets else {
-        unreachable!("expected SPS and PPS");
-    };
-    InternalParameters::parse_sps_and_pps(sps, pps, true)
-        .map(|p| p.generic_parameters)
-        .map_err(super::Error::invalid)
+    InternalParameters::from_sets(sets.iter().copied(), true).map(|p| p.generic_parameters)
 }
 
 /// A [super::Depacketizer] implementation which finds access unit boundaries
@@ -644,7 +641,7 @@ impl FrameEndBody<'_> {
     }
 
     /// Returns the parameters to prepend to the frame in the given format, if any.
-    fn prepend_params(&self, format: super::FrameFormat) -> Option<&InternalParameters> {
+    fn prepend_params(&self, format: super::FrameFormat) -> Option<Vec<&[u8]>> {
         use super::ParameterSetInsertion;
         let prepend = match format.parameter_set_insertion {
             ParameterSetInsertion::EachKeyFrame => {
@@ -654,7 +651,9 @@ impl FrameEndBody<'_> {
             ParameterSetInsertion::Never => false,
         };
         if prepend {
-            self.parameters.as_ref()
+            self.parameters
+                .as_ref()
+                .map(|p| p.generic_parameters.parameter_sets().collect())
         } else {
             None
         }
@@ -662,14 +661,8 @@ impl FrameEndBody<'_> {
 
     pub(super) fn data_len(&self, format: super::FrameFormat) -> Option<usize> {
         let au = self.au.as_ref()?;
-        let params_buf;
-        let params: &[&[u8]] = match self.prepend_params(format) {
-            Some(p) => {
-                params_buf = [&p.sps_nal[..], &p.pps_nal[..]];
-                &params_buf
-            }
-            None => &[],
-        };
+        let params_buf = self.prepend_params(format);
+        let params: &[&[u8]] = params_buf.as_deref().unwrap_or(&[]);
         Some(super::h26x::frame_len(au.nals, params))
     }
 
@@ -681,14 +674,8 @@ impl FrameEndBody<'_> {
         let Some(au) = self.au.as_ref() else {
             return false;
         };
-        let params_buf;
-        let params: &[&[u8]] = match self.prepend_params(format) {
-            Some(p) => {
-                params_buf = [&p.sps_nal[..], &p.pps_nal[..]];
-                &params_buf
-            }
-            None => &[],
-        };
+        let params_buf = self.prepend_params(format);
+        let params: &[&[u8]] = params_buf.as_deref().unwrap_or(&[]);
         super::h26x::visit_frame(
             au.nals,
             au.pieces,
@@ -729,69 +716,154 @@ fn can_end_au(nal_unit_type: UnitType) -> bool {
 
 #[derive(Clone, Debug)]
 struct InternalParameters {
+    /// The parameters presented: those of the active sets in `in_band`, or an
+    /// override set via [`VideoFrameStart::set_parameters`].
     generic_parameters: VideoParameters,
 
-    /// The (single) SPS NAL.
-    sps_nal: Bytes,
+    /// Every parameter set received in-band (or via `sprop-parameter-sets`,
+    /// or out of band), by key: SPSs without trailing data, PPSs as
+    /// received. A decoder keeps them all; each picture's PPS chooses among
+    /// them.
+    in_band: SetTable,
 
-    /// The (single) PPS NAL.
-    pps_nal: Bytes,
+    /// The id of the active SPS within `in_band`.
+    active_sps: u32,
 
     seen_extra_trailing_data: bool,
 
-    /// The parsed SPS and PPS, for parsing slice headers, or `None` if the
-    /// PPS couldn't be parsed. See `Depacketizer::slice_info`.
+    /// Every SPS and PPS in `in_band` that parses, for parsing slice headers.
+    /// See `Analyzer::slice_info`.
     slice_ctx: Option<std::sync::Arc<h264_reader::Context>>,
 
-    /// If set via [`crate::codec::VideoFrameStart::set_parameters`], the in-band SPS and PPS
-    /// which were overridden. Parameter sets received later are compared
-    /// against these to detect changes, so that a camera repeating its
-    /// original parameters doesn't undo the override.
-    overridden: Option<Box<(Bytes, Bytes)>>,
+    /// If `generic_parameters` is an override, the in-band parameters it
+    /// replaced. The override lasts until the in-band parameters change;
+    /// repeats of those it replaced, or changes to inactive sets, don't undo
+    /// it.
+    in_band_parameters: Option<Box<VideoParameters>>,
 }
 
 /// Parameters set via [`VideoFrameStart::set_parameters`], not yet committed.
 #[derive(Debug)]
-struct ParametersOverride(Box<InternalParameters>);
+struct ParametersOverride(Box<VideoParameters>);
 
 impl super::events::ParametersOverrideSlot for Option<ParametersOverride> {
     fn parameters(&self) -> Option<&VideoParameters> {
-        self.as_ref().map(|o| &o.0.generic_parameters)
+        self.as_ref().map(|o| &*o.0)
     }
 
     fn set(&mut self, parameters: &VideoParameters) -> Result<(), super::Error> {
-        let super::VideoParametersCodec::H264 { sps, pps } = &parameters.codec else {
+        if parameters.sets_for(super::VideoCodec::H264).is_none() {
             return Err(super::Error::invalid(
                 "parameters aren't for an H.264 stream",
             ));
-        };
-        let p =
-            InternalParameters::parse_sps_and_pps(sps, pps, true).map_err(super::Error::invalid)?;
-        *self = Some(ParametersOverride(Box::new(p)));
+        }
+        *self = Some(ParametersOverride(Box::new(parameters.clone())));
         Ok(())
     }
 }
 
 impl ParametersOverride {
-    /// Returns the parameters to use in place of `old`, remembering the in-band
-    /// parameter sets `old` represents so that repeats of them don't undo the override.
+    /// Returns the parameters to use in place of `old`, keeping the in-band
+    /// parameter sets `old` represents so that repeats of them don't undo the
+    /// override.
     fn commit(self, old: Option<&InternalParameters>) -> InternalParameters {
-        let mut new = *self.0;
-        if let Some(old) = old {
-            new.seen_extra_trailing_data = old.seen_extra_trailing_data;
-            new.overridden = Some(Box::new((
-                Bytes::copy_from_slice(old.in_band_sps()),
-                Bytes::copy_from_slice(old.in_band_pps()),
-            )));
-        } else {
-            new.seen_extra_trailing_data = false;
+        let mut new = match old {
+            Some(old) => old.clone(),
+            None => InternalParameters::from_sets(self.0.parameter_sets(), false)
+                .expect("VideoParameters' sets are valid"),
+        };
+        if new.in_band_parameters.is_none() {
+            new.in_band_parameters = Some(Box::new(new.generic_parameters.clone()));
         }
+        new.generic_parameters = *self.0;
         new
     }
 }
 
+/// Returns a parameter set's key and referent.
+fn keyed_set(nal: &[u8]) -> Result<KeyedSet, String> {
+    let (key, refers_to) = nal_set_key(nal)?;
+    Ok(KeyedSet {
+        key,
+        refers_to,
+        nal: Bytes::copy_from_slice(nal),
+    })
+}
+
+/// Returns a parameter set NAL unit's key and the id of the set it refers
+/// to, without copying it.
+fn nal_set_key(nal: &[u8]) -> Result<(SetKey, u32), String> {
+    let hex = crate::hex::LimitedHex::new(nal, 64);
+    let (&hdr, body) = nal.split_first().ok_or("empty NAL unit")?;
+    let kind = match hdr & 0b1_1111 {
+        7 => SetKind::Sps,
+        8 => SetKind::Pps,
+        _ => return Err(format!("not a parameter set: {hex}")),
+    };
+    let r = h264_reader::rbsp::BitReader::new(h264_reader::rbsp::ByteReader::without_skip(body));
+    set_key(kind, r).map_err(|e| format!("{e}: {hex}"))
+}
+
+/// Returns a parameter set's key and the id of the set it refers to (a
+/// PPS's SPS; 0 for an SPS), from its RBSP.
+fn set_key(kind: SetKind, mut r: impl h264_reader::rbsp::BitRead) -> Result<(SetKey, u32), String> {
+    let bad = |e| format!("can't parse {kind:?} id: {e:?}");
+    let (id, refers_to) = match kind {
+        SetKind::Sps => {
+            r.skip(24, "profile_idc, constraint flags, level_idc")
+                .map_err(bad)?;
+            (r.read_ue("seq_parameter_set_id").map_err(bad)?, 0)
+        }
+        _ => (
+            r.read_ue("pic_parameter_set_id").map_err(bad)?,
+            r.read_ue("seq_parameter_set_id").map_err(bad)?,
+        ),
+    };
+    if (kind == SetKind::Sps && id > 31) || id > 255 || refers_to > 31 {
+        return Err(format!("{kind:?} ids out of range"));
+    }
+    Ok((SetKey { kind, id }, refers_to))
+}
+
+/// A parsed SPS, with its RBSP and its canonical form; see
+/// [`super::h26x::canonical_nal`].
+struct ParsedSps {
+    sps: SeqParameterSet,
+    rbsp: Vec<u8>,
+    canonical: Bytes,
+    has_extra_trailing_data: bool,
+}
+
+fn parse_sps(nal: &[u8]) -> Result<ParsedSps, String> {
+    let rbsp = h264_reader::rbsp::decode_nal(nal)
+        .map_err(|_| "bad sps")?
+        .into_owned();
+    if rbsp.len() < 5 {
+        return Err("bad sps".into());
+    }
+    let mut end = RbspEnd::default();
+    let hex = crate::hex::LimitedHex::new(nal, 256);
+    let sps = SeqParameterSet::from_bits(TolerantBitReader::new(
+        h264_reader::rbsp::BitReader::new(&*rbsp),
+        &mut end,
+    ))
+    .map_err(|e| format!("Bad SPS {hex}: {e:?}"))?;
+    debug!(sps = %hex, "parsed SPS: {:#?}", sps);
+
+    // Drop any trailing data, so that repetitions of the SPS which differ
+    // only in trailing data are recognized as the same. The H.264 SPS
+    // syntax has no `more_rbsp_data()`, so this doesn't change its
+    // meaning. The PPS syntax does, so PPSs are left as is.
+    let canonical = Bytes::copy_from_slice(&super::h26x::canonical_nal(nal, 1, &end));
+    Ok(ParsedSps {
+        sps,
+        rbsp,
+        canonical,
+        has_extra_trailing_data: end.has_extra_trailing_data,
+    })
+}
+
 impl InternalParameters {
-    /// Parses metadata from the `format-specific-params` of a SDP `fmtp` media attribute.
     fn parse_format_specific_params(format_specific_params: &str) -> Result<Self, String> {
         let mut sprop_parameter_sets = None;
         for (attr, value) in FmtpParser::new(format_specific_params) {
@@ -802,36 +874,12 @@ impl InternalParameters {
         let sprop_parameter_sets = sprop_parameter_sets
             .ok_or_else(|| "no sprop-parameter-sets in H.264 format-specific-params".to_string())?;
 
-        let mut sps_nal = None;
-        let mut pps_nal = None;
-
+        let mut sets = Vec::new();
         let mut nal_fn = |nal: Bytes| -> Result<(), String> {
-            let hex = crate::hex::LimitedHex::new(&nal, 256);
-
-            let Some(&header) = nal.first() else {
+            if nal.is_empty() {
                 return Ok(()); // shouldn't happen by `process_annex_b` guarantee but whatever.
-            };
-            let header = h264_reader::nal::NalHeader::new(header)
-                .map_err(|_| format!("bad sprop-parameter-sets: bad header in NAL: {hex}"))?;
-            match header.nal_unit_type() {
-                UnitType::SeqParameterSet => {
-                    if sps_nal.is_some() {
-                        return Err("multiple SPSs are currently unsupported".into());
-                    }
-                    sps_nal = Some(nal);
-                }
-                UnitType::PicParameterSet => {
-                    if pps_nal.is_some() {
-                        return Err("multiple PPSs are currently unsupported".into());
-                    }
-                    pps_nal = Some(nal);
-                }
-                _ => {
-                    return Err(format!(
-                        "bad sprop-parameter-sets: unexpected non-SPS/PPS NAL: {hex}"
-                    ));
-                }
             }
+            sets.push(keyed_set(&nal).map_err(|e| format!("bad sprop-parameter-sets: {e}"))?);
             Ok(())
         };
 
@@ -849,103 +897,136 @@ impl InternalParameters {
                 })?;
             process_annex_b(part, &mut nal_fn)?;
         }
-        let sps_nal = sps_nal.ok_or_else(|| "bad sprop-parameter-sets: no sps".to_string())?;
-        let pps_nal = pps_nal.ok_or_else(|| "bad sprop-parameter-sets: no pps".to_string())?;
-        Self::parse_sps_and_pps(&sps_nal, &pps_nal, false)
+        let table = SetTable::from_distinct(sets).map_err(|k| {
+            format!(
+                "bad sprop-parameter-sets: multiple {:?}s with id {}",
+                k.kind, k.id
+            )
+        })?;
+        Self::from_table(table, None, false)
     }
 
-    fn parse_sps_and_pps(
-        sps_nal: &[u8],
-        pps_nal: &[u8],
-        mut seen_extra_trailing_data: bool,
-    ) -> Result<InternalParameters, String> {
-        let sps_rbsp = h264_reader::rbsp::decode_nal(sps_nal).map_err(|_| "bad sps")?;
-        if sps_rbsp.len() < 5 {
-            return Err("bad sps".into());
+    /// Returns parameters for the given sets, which must be exactly one SPS
+    /// and one or more PPSs referring to it, with distinct ids.
+    fn from_sets<'a>(
+        sets: impl IntoIterator<Item = &'a [u8]>,
+        seen_extra_trailing_data: bool,
+    ) -> Result<Self, super::Error> {
+        let sets = sets
+            .into_iter()
+            .map(keyed_set)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(super::Error::invalid)?;
+        let count = |kind| sets.iter().filter(|s| s.key.kind == kind).count();
+        if count(SetKind::Sps) != 1 || count(SetKind::Pps) == 0 {
+            return Err(super::Error::invalid(
+                "expected an SPS and one or more PPSs",
+            ));
         }
+        let table = SetTable::from_distinct(sets)
+            .map_err(|k| super::Error::invalid(format!("multiple PPSs with id {}", k.id)))?;
+        let p = Self::from_table(table, None, seen_extra_trailing_data)
+            .map_err(super::Error::invalid)?;
+        if p.in_band.iter().count() != p.generic_parameters.parameter_sets().count() {
+            return Err(super::Error::invalid("PPS refers to an SPS not supplied"));
+        }
+        Ok(p)
+    }
+
+    /// Returns parameters for `in_band`, with SPS `active_sps` (or else
+    /// [`SetTable::default_sps`]) active.
+    fn from_table(
+        in_band: SetTable,
+        active_sps: Option<u32>,
+        mut seen_extra_trailing_data: bool,
+    ) -> Result<Self, String> {
+        // Store SPSs without trailing data; see `parse_sps`. Sets which don't
+        // parse are kept as is; they're an error only if active.
+        let mut canonical = SetTable::default();
+        let mut parsed_spss = Vec::new();
+        for set in in_band.iter() {
+            let mut set = set.clone();
+            if set.key.kind == SetKind::Sps
+                && let Ok(p) = parse_sps(&set.nal)
+            {
+                if p.has_extra_trailing_data && !seen_extra_trailing_data {
+                    tracing::warn!(
+                        sps = %crate::hex::LimitedHex::new(&set.nal, 256),
+                        "Ignoring trailing data in SPS; \
+                         will not log about trailing data again for this stream."
+                    );
+                    seen_extra_trailing_data = true;
+                }
+                set.nal = p.canonical.clone();
+                parsed_spss.push((set.key.id, p));
+            }
+            canonical.insert(set);
+        }
+        let in_band = canonical;
+        let active_sps = active_sps
+            .or_else(|| in_band.default_sps())
+            .ok_or("no SPS")?;
+        let sps_set = in_band
+            .get(SetKey {
+                kind: SetKind::Sps,
+                id: active_sps,
+            })
+            .ok_or_else(|| format!("no SPS with id {active_sps}"))?;
+        let sps = match parsed_spss.iter().find(|(id, _)| *id == active_sps) {
+            Some((_, p)) => p,
+            None => return Err(parse_sps(&sps_set.nal).err().unwrap_or_default()),
+        };
+        let sps_nal = &sps.canonical[..];
+        let pps_nals: Vec<&[u8]> = in_band.ppss_of(active_sps).map(|s| &s.nal[..]).collect();
+        if pps_nals.is_empty() {
+            return Err(format!("no PPS refers to SPS {active_sps}"));
+        }
+
         let rfc6381_codec = format!(
             "avc1.{:02X}{:02X}{:02X}",
-            sps_rbsp[0], sps_rbsp[1], sps_rbsp[2]
+            sps.rbsp[0], sps.rbsp[1], sps.rbsp[2]
         );
-
-        let mut sps_end = RbspEnd::default();
-        let sps_hex = crate::hex::LimitedHex::new(sps_nal, 256);
-        let sps = h264_reader::nal::sps::SeqParameterSet::from_bits(TolerantBitReader::new(
-            h264_reader::rbsp::BitReader::new(&*sps_rbsp),
-            &mut sps_end,
-        ))
-        .map_err(|e| format!("Bad SPS {sps_hex}: {e:?}"))?;
-        debug!(sps = %sps_hex, "parsed SPS: {:#?}", sps);
-        if sps_end.has_extra_trailing_data && !seen_extra_trailing_data {
-            tracing::warn!(
-                sps = %sps_hex,
-                "Ignoring trailing data in SPS; \
-                 will not log about trailing data again for this stream."
-            );
-            seen_extra_trailing_data = true;
-        }
-
-        // Drop any trailing data, so that repetitions of the SPS which differ
-        // only in trailing data are recognized as the same. The H.264 SPS
-        // syntax has no `more_rbsp_data()`, so this doesn't change its
-        // meaning. The PPS syntax does, so it's left as is.
-        let canonical_sps = super::h26x::canonical_nal(sps_nal, 1, &sps_end);
-        let sps_nal = &*canonical_sps;
-
-        let all_pixel_dimensions = Self::all_pixel_dimensions(&sps)
+        let all_pixel_dimensions = Self::all_pixel_dimensions(&sps.sps)
             .map_err(|e| format!("SPS has invalid pixel dimensions: {e:?}"))?;
 
-        let (decoder_config_record, sps_nal, pps_nal) = {
-            // Create the AVCDecoderConfiguration, ISO/IEC 14496-15 section 5.2.4.1.
-            // The beginning of the AVCDecoderConfiguration takes a few values from
-            // the SPS (ISO/IEC 14496-10 section 7.3.2.1.1).
-            let mut buf = BytesMut::with_capacity(11 + sps_nal.len() + pps_nal.len());
-            buf.put_u8(1); // configurationVersion
-            buf.extend(&sps_rbsp[0..=2]); // profile_idc . AVCProfileIndication
-            // ...misc bits... . profile_compatibility
-            // level_idc . AVCLevelIndication
+        // Create the AVCDecoderConfiguration, ISO/IEC 14496-15 section 5.2.4.1.
+        // The beginning of the AVCDecoderConfiguration takes a few values from
+        // the SPS (ISO/IEC 14496-10 section 7.3.2.1.1).
+        let mut buf = BytesMut::new();
+        buf.put_u8(1); // configurationVersion
+        buf.extend(&sps.rbsp[0..=2]); // profile_idc . AVCProfileIndication
+        // ...misc bits... . profile_compatibility
+        // level_idc . AVCLevelIndication
 
-            // Hardcode lengthSizeMinusOne to 3, matching 4-byte lengths.
-            buf.put_u8(0xff);
+        // Hardcode lengthSizeMinusOne to 3, matching 4-byte lengths.
+        buf.put_u8(0xff);
 
-            // Only support one SPS and PPS.
-            // ffmpeg's ff_isom_write_avcc has the same limitation, so it's probably
-            // fine. This next byte is a reserved 0b111 + a 5-bit # of SPSs (1).
-            buf.put_u8(0xe1);
-            buf.extend(
-                &u16::try_from(sps_nal.len())
-                    .map_err(|_| {
-                        format!("SPS NAL is {} bytes long; must fit in u16", sps_nal.len())
-                    })?
-                    .to_be_bytes()[..],
-            );
-            let sps_nal_start = buf.len();
-            buf.extend_from_slice(sps_nal);
-            let sps_nal_end = buf.len();
-            buf.put_u8(1); // # of PPSs.
-            buf.extend(
-                &u16::try_from(pps_nal.len())
-                    .map_err(|_| {
-                        format!("PPS NAL is {} bytes long; must fit in u16", pps_nal.len())
-                    })?
-                    .to_be_bytes()[..],
-            );
-            let pps_nal_start = buf.len();
-            buf.extend_from_slice(pps_nal);
-            let pps_nal_end = buf.len();
-            assert_eq!(
-                buf.len(),
-                11 + (sps_nal_end - sps_nal_start) + (pps_nal_end - pps_nal_start)
-            );
-
-            let buf = buf.freeze();
-            let sps_nal = buf.slice(sps_nal_start..sps_nal_end);
-            let pps_nal = buf.slice(pps_nal_start..pps_nal_end);
-            (buf, sps_nal, pps_nal)
+        let mut ranges = Vec::with_capacity(1 + pps_nals.len());
+        let mut put_nal = |buf: &mut BytesMut, nal: &[u8]| -> Result<(), String> {
+            let len = u16::try_from(nal.len())
+                .map_err(|_| format!("{}-byte NAL must fit in u16", nal.len()))?;
+            buf.put_u16(len);
+            let start = buf.len();
+            buf.extend_from_slice(nal);
+            ranges.push(start..buf.len());
+            Ok(())
         };
 
+        // A reserved 0b111 + a 5-bit # of SPSs: only the active one.
+        buf.put_u8(0xe1);
+        put_nal(&mut buf, sps_nal)?;
+        buf.put_u8(u8::try_from(pps_nals.len()).map_err(|_| "more than 255 PPSs".to_owned())?);
+        for nal in &pps_nals {
+            put_nal(&mut buf, nal)?;
+        }
+        let decoder_config_record = buf.freeze();
+        let sets: Box<[Bytes]> = ranges
+            .into_iter()
+            .map(|r| decoder_config_record.slice(r))
+            .collect();
+
         let (pixel_aspect_ratio, frame_rate);
-        match sps.vui_parameters {
+        match sps.sps.vui_parameters {
             Some(ref vui) => {
                 pixel_aspect_ratio = vui
                     .aspect_ratio_info
@@ -965,76 +1046,102 @@ impl InternalParameters {
                 frame_rate = None;
             }
         }
-        let slice_ctx = Self::slice_ctx(sps, &pps_nal);
+        let set_refs: Vec<&[u8]> = sets.iter().map(|s| &s[..]).collect();
+        let slice_ctx = Self::slice_ctx(&in_band, parsed_spss);
         Ok(InternalParameters {
             generic_parameters: VideoParameters {
                 rfc6381_codec,
                 all_pixel_dimensions,
                 pixel_aspect_ratio,
                 frame_rate,
-                annex_b_parameter_sets: super::h26x::annex_b_parameter_sets(&[&sps_nal, &pps_nal]),
+                annex_b_parameter_sets: super::h26x::annex_b_parameter_sets(&set_refs),
                 decoder_config_record,
-                codec: super::VideoParametersCodec::H264 {
-                    sps: sps_nal.clone(),
-                    pps: pps_nal.clone(),
-                },
+                codec: super::VideoCodec::H264,
+                parameter_sets: sets,
             },
-            sps_nal,
-            pps_nal,
+            in_band,
+            active_sps,
             seen_extra_trailing_data,
             slice_ctx,
-            overridden: None,
+            in_band_parameters: None,
         })
     }
 
-    /// Returns a context for parsing slice headers, or `None` if the PPS can't
-    /// be parsed. Failure is logged but otherwise tolerated, as slice headers
-    /// are only needed to detect leading pictures; see
-    /// [`VideoFrameStart::is_rasl`].
+    /// Returns a context for parsing slice headers, with every SPS and PPS
+    /// that parses, or `None` if none of the PPSs do. Failure is logged but
+    /// otherwise tolerated, as slice headers are only needed to detect
+    /// leading pictures; see [`VideoFrameStart::is_rasl`].
     fn slice_ctx(
-        sps: SeqParameterSet,
-        pps_nal: &[u8],
+        in_band: &SetTable,
+        spss: Vec<(u32, ParsedSps)>,
     ) -> Option<std::sync::Arc<h264_reader::Context>> {
         let mut ctx = h264_reader::Context::new();
-        ctx.put_seq_param_set(sps);
-        let pps_hex = crate::hex::LimitedHex::new(pps_nal, 256);
-        let pps_rbsp = match h264_reader::rbsp::decode_nal(pps_nal) {
-            Ok(r) => r,
-            Err(e) => {
-                debug!(pps = %pps_hex, error = %e, "Can't decode PPS");
-                return None;
-            }
-        };
-        let mut end = RbspEnd::default();
-        match h264_reader::nal::pps::PicParameterSet::from_bits(
-            &ctx,
-            TolerantBitReader::new(h264_reader::rbsp::BitReader::new(&*pps_rbsp), &mut end),
-        ) {
-            Ok(pps) => ctx.put_pic_param_set(pps),
-            Err(e) => {
-                debug!(
+        for (_, p) in spss {
+            ctx.put_seq_param_set(p.sps);
+        }
+        let mut any = false;
+        for set in in_band.iter().filter(|s| s.key.kind == SetKind::Pps) {
+            let pps_hex = crate::hex::LimitedHex::new(&set.nal, 256);
+            let pps_rbsp = match h264_reader::rbsp::decode_nal(&set.nal) {
+                Ok(r) => r,
+                Err(e) => {
+                    debug!(pps = %pps_hex, error = %e, "Can't decode PPS");
+                    continue;
+                }
+            };
+            let mut end = RbspEnd::default();
+            match h264_reader::nal::pps::PicParameterSet::from_bits(
+                &ctx,
+                TolerantBitReader::new(h264_reader::rbsp::BitReader::new(&*pps_rbsp), &mut end),
+            ) {
+                Ok(pps) => {
+                    ctx.put_pic_param_set(pps);
+                    any = true;
+                }
+                Err(e) => debug!(
                     pps = %pps_hex,
                     error = ?e,
                     "Can't parse PPS; won't detect leading pictures"
-                );
-                return None;
+                ),
             }
         }
-        Some(std::sync::Arc::new(ctx))
+        any.then(|| std::sync::Arc::new(ctx))
     }
 
-    /// Returns the SPS as last received in-band (or via `sprop-parameter-sets`).
-    fn in_band_sps(&self) -> &[u8] {
-        self.overridden
-            .as_ref()
-            .map_or(&self.sps_nal[..], |o| &o.0[..])
+    /// Keeps `old`'s override, if any, unless the in-band parameters it
+    /// replaced have changed.
+    fn carry_override(&mut self, old: Option<&InternalParameters>) {
+        if let Some(in_band) = old.and_then(|o| o.in_band_parameters.as_ref())
+            && **in_band == self.generic_parameters
+        {
+            self.generic_parameters = old.expect("in_band is from old").generic_parameters.clone();
+            self.in_band_parameters = Some(in_band.clone());
+        }
     }
 
-    /// Returns the PPS as last received in-band (or via `sprop-parameter-sets`).
-    fn in_band_pps(&self) -> &[u8] {
-        self.overridden
-            .as_ref()
-            .map_or(&self.pps_nal[..], |o| &o.1[..])
+    /// Returns the in-band parameter set with the given key, if any.
+    fn in_band_set(&self, key: SetKey) -> Option<&[u8]> {
+        self.in_band.get(key).map(|s| &s.nal[..])
+    }
+
+    /// Returns the SPS PPS `pps_id` refers to, if it's known.
+    fn sps_of_pps(&self, pps_id: u32) -> Option<u32> {
+        self.in_band
+            .get(SetKey {
+                kind: SetKind::Pps,
+                id: pps_id,
+            })
+            .map(|s| s.refers_to)
+    }
+
+    /// Returns true if `in_band` has more than one SPS, so that each
+    /// picture's PPS must be checked for which is active.
+    fn has_several_spss(&self) -> bool {
+        self.in_band
+            .iter()
+            .filter(|s| s.key.kind == SetKind::Sps)
+            .nth(1)
+            .is_some()
     }
 
     // XXX: copy'n'pasted'n'modified from `h264-reader`.
@@ -1148,14 +1255,14 @@ pub(crate) enum PacketizeCodec {}
 impl super::h26x::packetizer::Codec for PacketizeCodec {
     type Header = [u8; 1];
     type FuHeader = [u8; 2];
-    const PARAMETER_SETS: usize = 2;
-    const TOLERATES_TRAILING_DATA: &'static [bool] = &[true, false];
+    fn tolerates_trailing_data(kind: SetKind) -> bool {
+        kind == SetKind::Sps
+    }
 
     fn parameter_sets(parameters: &VideoParameters) -> Option<Vec<Bytes>> {
-        match &parameters.codec {
-            super::VideoParametersCodec::H264 { sps, pps } => Some(vec![sps.clone(), pps.clone()]),
-            _ => None,
-        }
+        parameters
+            .sets_for(super::VideoCodec::H264)
+            .map(<[Bytes]>::to_vec)
     }
 
     fn parameters(sets: &[&[u8]]) -> Result<VideoParameters, super::Error> {
@@ -1168,17 +1275,24 @@ impl super::h26x::packetizer::Codec for PacketizeCodec {
             .rfc6381_codec()
             .strip_prefix("avc1.")
             .expect("H.264 codec string starts with avc1.");
+        let sprop = sets
+            .iter()
+            .map(|s| e.encode(s))
+            .collect::<Vec<_>>()
+            .join(",");
         super::PayloadFormat::new("video", "H264", 90_000).with_fmtp(format!(
-            "packetization-mode=1;profile-level-id={profile_level_id};sprop-parameter-sets={},{}",
-            e.encode(&sets[0]),
-            e.encode(&sets[1]),
+            "packetization-mode=1;profile-level-id={profile_level_id};sprop-parameter-sets={sprop}",
         ))
     }
 
-    fn parameter_set_index([hdr]: [u8; 1]) -> Option<usize> {
+    fn set_key(nal: &[u8]) -> Result<(SetKey, u32), String> {
+        nal_set_key(nal)
+    }
+
+    fn set_kind([hdr]: [u8; 1]) -> Option<SetKind> {
         match unit_type(hdr) {
-            UnitType::SeqParameterSet => Some(0),
-            UnitType::PicParameterSet => Some(1),
+            UnitType::SeqParameterSet => Some(SetKind::Sps),
+            UnitType::PicParameterSet => Some(SetKind::Pps),
             _ => None,
         }
     }
@@ -1855,6 +1969,121 @@ mod tests {
         };
         assert!(frame.has_new_parameters);
         assert!(d.parameters().is_some());
+    }
+
+    /// Tests a stream with several PPSs, and a switch to another SPS.
+    #[test]
+    fn several_parameter_sets() {
+        init_logging();
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let sps0 = hex("674d002a95a81e0089f9610000030001000003003284");
+        let pps0 = hex("68ee3c80");
+        // The same, with ids changed: PPS 1 (SPS 0); SPS 1; PPS 2 (SPS 1).
+        let pps1 = hex("685b8f20");
+        let sps1 = hex("674d002a456a0780227e5840000003004000000ca1");
+        let pps2 = hex("686ae3c8");
+
+        let p = crate::codec::VideoParameters::from_h264_parameter_sets([&pps1[..], &sps0, &pps0])
+            .unwrap();
+        assert_eq!(
+            p.parameter_sets().collect::<Vec<_>>(),
+            [&sps0[..], &pps0, &pps1]
+        );
+        let record = p.extra_data(crate::codec::FrameFormat::MP4);
+        assert!(
+            record.ends_with(&[&[2, 0, 4][..], &pps0, &[0, 4], &pps1].concat()),
+            "avcC holds both PPSs: {record:02x?}"
+        );
+        #[cfg(feature = "unstable-send")]
+        assert!(
+            p.payload_format()
+                .unwrap()
+                .fmtp()
+                .unwrap()
+                .contains(&format!(
+                    "sprop-parameter-sets={},{},{}",
+                    b64.encode(&sps0),
+                    b64.encode(&pps0),
+                    b64.encode(&pps1)
+                ))
+        );
+        for bad in [
+            &[&sps0[..], &pps0, &pps0][..],    // two PPSs with id 0.
+            &[&sps0[..], &sps1, &pps0, &pps2], // two SPSs.
+            &[&sps0[..], &pps0, &pps2],        // PPS 2 refers to SPS 1.
+        ] {
+            crate::codec::VideoParameters::from_h264_parameter_sets(bad.iter().copied())
+                .unwrap_err();
+        }
+
+        let sprop = format!(
+            "packetization-mode=1;profile-level-id=4d002a;sprop-parameter-sets={},{},{}",
+            b64.encode(&sps0),
+            b64.encode(&pps0),
+            b64.encode(&pps1),
+        );
+        let mut d = super::Depacketizer::new(90_000, Some(&sprop)).unwrap();
+        assert_eq!(d.parameters(), Some(&p));
+
+        // A slice header begins with `first_mb_in_slice`, `slice_type`, and
+        // `pic_parameter_set_id`: ue(0) is `1`, ue(1) is `010`, ue(2) is `011`.
+        let slice = |nal_type: u8, pps_id: u8| -> Vec<u8> {
+            vec![nal_type, [0xe0, 0xd0, 0xd8][usize::from(pps_id)]]
+        };
+        let (idr, p_slice) = (0x65, 0x41);
+        let mut buf = MarkBuf::new(65536);
+        let mut seq = 0;
+        let mut push_frame = |nals: &[&[u8]]| {
+            for (i, nal) in nals.iter().enumerate() {
+                let pkt = TestPacket {
+                    ctx: crate::PacketContext::dummy(),
+                    timestamp: crate::Timestamp {
+                        timestamp: i64::from(seq) * 3000,
+                        clock_rate: NonZeroU32::new(90_000).unwrap(),
+                        start: 0,
+                    },
+                    ssrc: 0,
+                    sequence_number: seq,
+                    loss: 0,
+                    mark: i == nals.len() - 1,
+                    payload_type: 0,
+                }
+                .write(&mut buf, nal.iter().copied());
+                d.push_collect(&pkt);
+            }
+            seq += 1;
+            let frame = match d.pull() {
+                Some(Ok(Item::Video(frame))) => frame,
+                o => panic!("unexpected pull result {o:#?}"),
+            };
+            let sets = d.parameters().unwrap().parameter_sets().map(<[u8]>::to_vec);
+            (frame.has_new_parameters, sets.collect::<Vec<_>>())
+        };
+
+        let want = vec![sps0.clone(), pps0.clone(), pps1.clone()];
+        for (i, nals) in [
+            &[&sps0[..], &pps0, &pps1, &slice(idr, 0)][..],
+            &[&slice(p_slice, 1)],
+            &[&slice(p_slice, 0)],
+            &[&pps1, &slice(p_slice, 1)],
+            &[&sps1, &pps2, &slice(p_slice, 0)],
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(push_frame(nals), (false, want.clone()), "frame {i}");
+        }
+        assert_eq!(
+            push_frame(&[&slice(idr, 2)]),
+            (true, vec![sps1.clone(), pps2.clone()])
+        );
     }
 
     #[test]
@@ -3569,10 +3798,7 @@ mod tests {
             start: Option<(bool, Vec<u8>)>,
         }
         fn sps(p: Option<&crate::codec::VideoParameters>) -> Vec<u8> {
-            match &p.unwrap().codec {
-                crate::codec::VideoParametersCodec::H264 { sps, .. } => sps.to_vec(),
-                _ => unreachable!(),
-            }
+            p.unwrap().parameter_sets().next().unwrap().to_vec()
         }
         impl VideoHandler<crate::PacketContext> for Overrider {
             fn frame_start(
@@ -3644,10 +3870,7 @@ mod tests {
             ]
         );
         let Some(v) = d.parameters() else { panic!() };
-        let crate::codec::VideoParametersCodec::H264 { sps, .. } = &v.codec else {
-            panic!()
-        };
-        assert_eq!(&sps[..], SPS_B);
+        assert_eq!(v.parameter_sets().next().unwrap(), SPS_B);
     }
 
     /// `VideoParameters::from_h264_parameter_sets` accepts sets in any order,
@@ -4216,6 +4439,37 @@ mod packetizer_tests {
     /// taken over: applied before the frame's first other unit (after any
     /// access unit delimiter) and inserted there as the option says, just
     /// as with `push_frame`.
+    /// Tests in-band parameter sets with new ids: a PPS adds to the sets in
+    /// effect; an SPS replaces the active one and its PPSs.
+    #[test]
+    fn in_band_parameter_sets_with_new_ids() {
+        const PPS1: &[u8] = b"\x68\x5b\x8f\x20"; // PPS 1, referring to SPS 0.
+        const SPS1: &[u8] =
+            b"\x67\x4d\x00\x2a\x45\x6a\x07\x80\x22\x7e\x58\x40\x00\x00\x03\x00\x40\x00\x00\x0c\xa1";
+        const PPS2: &[u8] = b"\x68\x6a\xe3\xc8"; // PPS 2, referring to SPS 1.
+        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        let mut r = Recorder::default();
+        let mut push = |p: &mut Packetizer, ts, nals: &[&[u8]]| {
+            p.start_frame(frame(ts, true), &mut r);
+            for nal in nals {
+                p.push_unit(Position::Complete, &[nal], &mut r);
+            }
+            p.end_frame(&mut r);
+            p.parameters()
+                .parameter_sets()
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(push(&mut p, 0, &[PPS1, b"\x65idr"]), [SPS, PPS, PPS1]);
+        assert!(p.payload_format().fmtp().unwrap().contains(&format!(
+            "sprop-parameter-sets={},{},{}",
+            base64::engine::general_purpose::STANDARD.encode(SPS),
+            base64::engine::general_purpose::STANDARD.encode(PPS),
+            base64::engine::general_purpose::STANDARD.encode(PPS1),
+        )));
+        assert_eq!(push(&mut p, 1, &[SPS1, PPS2, b"\x65idr"]), [SPS1, PPS2]);
+    }
+
     #[test]
     fn push_unit_in_band_parameter_sets() {
         let au: [&[u8]; 5] = [b"\x09\xf0", SPS_B, PPS_B, b"\x06sei", b"\x65idr"];

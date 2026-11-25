@@ -13,26 +13,31 @@ use super::nal::{Pps, Sps, UnitType};
 /// allocation by reference count.
 pub struct Out {
     pub record: Bytes,
-    pub sps: Bytes,
-    pub pps: Bytes,
     pub vps: Bytes,
+    pub sps: Bytes,
+    pub ppss: Vec<Bytes>,
 }
 
-/// Creates a `HEVCDecoderConfigurationRecord` for the active PPS, SPS, and VPS.
+/// Creates a `HEVCDecoderConfigurationRecord` for the active VPS and SPS and
+/// the PPSs referring to it, each `(parsed, raw)`.
 ///
-/// Only a single of each of may be active at a time according to H.265, so this
-/// should be sufficient. If the active parameter set changes,
+/// Only one VPS and SPS may be active at a time, but each picture chooses
+/// among the PPSs. If the sets change,
 /// [`crate::codec::VideoFrameEnd::has_new_parameters`] will return true.
 ///
 /// Always declares `lengthSizeMinusOne` of 3, meaning that NAL units are
 /// prefixed with a 4-byte length.
+///
+/// # Panics
+///
+/// If `ppss` is empty.
 pub(crate) fn decoder_configuration_record(
-    raw_pps: &[u8],
-    pps: &Pps,
+    ppss: &[(&Pps, &[u8])],
     raw_sps: &[u8],
     sps: &Sps,
     raw_vps: &[u8],
 ) -> Out {
+    let pps = ppss.first().expect("at least one PPS").0;
     let mut record = Vec::new();
 
     // unsigned int(8) configurationVersion = 1;
@@ -57,19 +62,21 @@ pub(crate) fn decoder_configuration_record(
         .and_then(|v| v.min_spatial_segmentation_idc())
         .unwrap_or(0);
     record.extend(&(0b1111_0000_0000_0000 | min_spatial_segmentation_idc).to_be_bytes()[..]);
-    let parallelism_type: u8 = if min_spatial_segmentation_idc == 0 {
-        0
-    } else {
-        match (
-            pps.entropy_coding_sync_enabled_flag(),
-            pps.tiles_enabled_flag(),
-        ) {
-            (true, true) => 0,
-            (true, false) => 3,
-            (false, true) => 2,
-            (false, false) => 1,
-        }
-    };
+    let flags = |p: &Pps| (p.entropy_coding_sync_enabled_flag(), p.tiles_enabled_flag());
+    let parallelism_type: u8 =
+        if min_spatial_segmentation_idc == 0 || ppss.iter().any(|(p, _)| flags(p) != flags(pps)) {
+            0 // unknown or mixed.
+        } else {
+            match (
+                pps.entropy_coding_sync_enabled_flag(),
+                pps.tiles_enabled_flag(),
+            ) {
+                (true, true) => 0,
+                (true, false) => 3,
+                (false, true) => 2,
+                (false, false) => 1,
+            }
+        };
 
     // bit(6) reserved = ‘111111’b;
     // unsigned int(2) parallelismType;
@@ -113,32 +120,43 @@ pub(crate) fn decoder_configuration_record(
     //   }
     // }
     record.push(3); // 3 arrays: VPS, SPS, PPS
-    let vps_range = append_array(raw_vps, UnitType::VpsNut, &mut record);
-    let sps_range = append_array(raw_sps, UnitType::SpsNut, &mut record);
-    let pps_range = append_array(raw_pps, UnitType::PpsNut, &mut record);
+    let vps_range = append_array(&[raw_vps], UnitType::VpsNut, &mut record).remove(0);
+    let sps_range = append_array(&[raw_sps], UnitType::SpsNut, &mut record).remove(0);
+    let raw_ppss: Vec<&[u8]> = ppss.iter().map(|(_, n)| *n).collect();
+    let pps_ranges = append_array(&raw_ppss, UnitType::PpsNut, &mut record);
     let record = Bytes::from(record);
     let vps = record.slice(vps_range);
     let sps = record.slice(sps_range);
-    let pps = record.slice(pps_range);
+    let ppss = pps_ranges.into_iter().map(|r| record.slice(r)).collect();
 
     Out {
         record,
         vps,
         sps,
-        pps,
+        ppss,
     }
 }
 
-fn append_array(nal: &[u8], unit_type: UnitType, record: &mut Vec<u8>) -> Range<usize> {
-    record.extend([0b1000_0000 | u8::from(unit_type), 0, 1]);
+/// Appends an array of NAL units of one type, returning each one's range.
+fn append_array(nals: &[&[u8]], unit_type: UnitType, record: &mut Vec<u8>) -> Vec<Range<usize>> {
+    record.push(0b1000_0000 | u8::from(unit_type));
     record.extend(
-        &u16::try_from(nal.len())
-            .expect("nalUnitLength must fit in u16")
+        &u16::try_from(nals.len())
+            .expect("numNalus must fit in u16")
             .to_be_bytes()[..],
     );
-    let start = record.len();
-    record.extend_from_slice(nal);
-    start..record.len()
+    nals.iter()
+        .map(|nal| {
+            record.extend(
+                &u16::try_from(nal.len())
+                    .expect("nalUnitLength must fit in u16")
+                    .to_be_bytes()[..],
+            );
+            let start = record.len();
+            record.extend_from_slice(nal);
+            start..record.len()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -169,8 +187,8 @@ mod tests {
         let sps = nal::Sps::from_bits(sps_bits).unwrap();
         let (vps_h, _vps_bits) = nal::split(&raw_vps).unwrap();
         assert_eq!(vps_h.unit_type(), nal::UnitType::VpsNut);
-        let record = decoder_configuration_record(&raw_pps, &pps, &raw_sps, &sps, &raw_vps);
-        assert_eq_hex!(record.pps, raw_pps);
+        let record = decoder_configuration_record(&[(&pps, &raw_pps)], &raw_sps, &sps, &raw_vps);
+        assert_eq_hex!(record.ppss[0], raw_pps);
         assert_eq_hex!(record.sps, raw_sps);
         assert_eq_hex!(record.vps, raw_vps);
         const EXPECTED: &[u8; 125] = b"\
@@ -201,8 +219,8 @@ mod tests {
         assert_eq!(sps.rfc6381_codec(), "hvc1.1.2.L153.00");
         let (vps_h, _vps_bits) = nal::split(raw_vps).unwrap();
         assert_eq!(vps_h.unit_type(), nal::UnitType::VpsNut);
-        let record = decoder_configuration_record(raw_pps, &pps, raw_sps, &sps, raw_vps);
-        assert_eq_hex!(record.pps, raw_pps);
+        let record = decoder_configuration_record(&[(&pps, raw_pps)], raw_sps, &sps, raw_vps);
+        assert_eq_hex!(record.ppss[0], raw_pps);
         assert_eq_hex!(record.sps, raw_sps);
         assert_eq_hex!(record.vps, raw_vps);
         let expected = &b"\x01\x01\x40\x00\x00\x00\x00\x00\x00\x00\x00\x00\x99\xf0\x00\xfc\xfd\xf8\xf8\x00\x00\x0f\x03\xa0\x00\x01\x00\x18\x40\x01\x0c\x01\xff\xff\x01\x40\x00\x00\x03\x00\x00\x03\x00\x00\x03\x00\x00\x03\x00\x99\xac\x09\xa1\x00\x01\x00\x31\x42\x01\x01\x01\x40\x00\x00\x03\x00\x00\x03\x00\x00\x03\x00\x00\x03\x00\x99\xa0\x01\x50\x20\x06\x01\xf1\x39\x6b\xb9\x1b\x06\xb9\x54\x4d\xc0\x40\x40\x41\x00\x00\x03\x00\x01\x00\x00\x03\x00\x1e\x08\xa2\x00\x01\x00\x07\x44\x01\xc0\x73\xc0\x4c\x90"[..];

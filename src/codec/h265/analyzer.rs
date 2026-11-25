@@ -11,7 +11,7 @@ use tracing::{debug, enabled, trace};
 
 use super::{AuData, FrameEndBody, InternalParameters, Nal, ParametersOverride, is_rasl, nal};
 use crate::buf::{BufRange, Mark, MarkBuf};
-use crate::codec::h26x::{Delivery, NalAnalyzer, check_range};
+use crate::codec::h26x::{Delivery, NalAnalyzer, SetKey, SetKind, check_range};
 use crate::codec::{
     Accumulate, Corruption, DecodabilityState, DecodabilityTracker, Error, FrameBody, Loss,
     LossReason, VideoFrameEnd, VideoFrameStart, VideoHandler, VideoParameters,
@@ -172,6 +172,10 @@ struct FrameMeta {
     /// True once the first slice segment header has been parsed (or found
     /// unparseable) through its references.
     pic_refs_parsed: bool,
+
+    /// The SPS the picture's PPS refers to, if it's not the one active
+    /// before this access unit.
+    activate: Option<u32>,
 }
 
 impl FrameMeta {
@@ -216,114 +220,29 @@ impl Default for FrameMeta {
             last_nal_hdr: None,
             param_override: None,
             pic_refs_parsed: false,
+            activate: None,
         }
     }
 }
 
-#[derive(Debug, Default)]
-struct NewParams {
-    vps: Option<Bytes>,
-    sps: Option<Bytes>,
-    pps: Option<Bytes>,
+type NewParams = crate::codec::h26x::NewParams<InternalParameters>;
 
-    /// Parameters parsed from the above when the frame started, to be
-    /// committed when it ends. Reset if another parameter set arrives.
-    parsed: Option<InternalParameters>,
-}
-
-/// The kinds of parameter sets Retina tracks.
-#[derive(Copy, Clone, Debug)]
-enum ParameterSetKind {
-    Vps,
-    Sps,
-    Pps,
-}
-
-impl ParameterSetKind {
-    fn of(hdr: nal::Header) -> Option<Self> {
-        match hdr.unit_type() {
-            nal::UnitType::VpsNut => Some(Self::Vps),
-            nal::UnitType::SpsNut => Some(Self::Sps),
-            nal::UnitType::PpsNut => Some(Self::Pps),
-            _ => None,
-        }
-    }
-
-    /// Returns the set of this kind as last received in-band.
-    fn in_band(self, p: &InternalParameters) -> &[u8] {
-        match self {
-            Self::Vps => p.in_band_vps(),
-            Self::Sps => p.in_band_sps(),
-            Self::Pps => p.in_band_pps(),
-        }
-    }
-
-    /// Returns true if sets of this kind are equivalent despite differing
-    /// trailing data; see [`crate::codec::h26x::set_matches`].
-    ///
-    /// Not the VPS, which isn't parsed.
-    fn tolerates_trailing_data(self) -> bool {
-        matches!(self, Self::Sps | Self::Pps)
+/// Returns the kind of a parameter set Retina tracks, if `hdr` is one.
+fn set_kind(hdr: nal::Header) -> Option<SetKind> {
+    match hdr.unit_type() {
+        nal::UnitType::VpsNut => Some(SetKind::Vps),
+        nal::UnitType::SpsNut => Some(SetKind::Sps),
+        nal::UnitType::PpsNut => Some(SetKind::Pps),
+        _ => None,
     }
 }
 
-impl NewParams {
-    fn get(&self, kind: ParameterSetKind) -> Option<&Bytes> {
-        match kind {
-            ParameterSetKind::Vps => self.vps.as_ref(),
-            ParameterSetKind::Sps => self.sps.as_ref(),
-            ParameterSetKind::Pps => self.pps.as_ref(),
-        }
-    }
-
-    fn get_mut(&mut self, kind: ParameterSetKind) -> &mut Option<Bytes> {
-        match kind {
-            ParameterSetKind::Vps => &mut self.vps,
-            ParameterSetKind::Sps => &mut self.sps,
-            ParameterSetKind::Pps => &mut self.pps,
-        }
-    }
-
-    /// Returns a copy of the parameter sets, without parsed parameters.
-    fn sets(&self) -> Box<Self> {
-        Box::new(NewParams {
-            vps: self.vps.clone(),
-            sps: self.sps.clone(),
-            pps: self.pps.clone(),
-            parsed: None,
-        })
-    }
-
-    /// Records a parameter set of the given kind in `slot`, which holds
-    /// changes relative to `base`, the set of that kind in effect before them.
-    ///
-    /// `matches` compares the parameter set to stored bytes; `copy` copies it.
-    /// A repeat of the latest set of this kind changes nothing, and a repeat
-    /// of `base` undoes a change.
-    fn note(
-        slot: &mut Option<Box<Self>>,
-        kind: ParameterSetKind,
-        base: Option<&[u8]>,
-        matches: impl Fn(&[u8]) -> bool,
-        copy: impl FnOnce() -> Bytes,
-    ) {
-        let latest = slot.as_ref().and_then(|np| np.get(kind)).map(|b| &b[..]);
-        if latest.or(base).is_some_and(&matches) {
-            return;
-        }
-        if latest.is_some() && base.is_some_and(&matches) {
-            let np = slot.as_mut().expect("latest is from slot");
-            *np.get_mut(kind) = None;
-            np.parsed = None;
-            if np.vps.is_none() && np.sps.is_none() && np.pps.is_none() {
-                *slot = None;
-            }
-            return;
-        }
-        let np = slot.get_or_insert_default();
-        *np.get_mut(kind) = Some(copy());
-        np.parsed = None;
-    }
+/// Returns true if sets of this kind are equivalent despite differing
+/// trailing data; see [`crate::codec::h26x::set_matches`].
+///
+/// Not the VPS, which isn't parsed.
+fn tolerates_trailing_data(kind: SetKind) -> bool {
+    matches!(kind, SetKind::Sps | SetKind::Pps)
 }
 
 fn is_vcl(hdr: nal::Header) -> bool {
@@ -351,10 +270,13 @@ impl<Ctx: Clone> Analyzer<Ctx> {
     /// Returns an [`crate::codec::ErrorKind::Invalid`] error if `parameters`
     /// aren't for H.265.
     pub fn with_parameters(parameters: &VideoParameters) -> Result<Self, Error> {
-        let super::super::VideoParametersCodec::H265 { vps, sps, pps } = &parameters.codec else {
+        if parameters
+            .sets_for(super::super::VideoCodec::H265)
+            .is_none()
+        {
             return Err(Error::invalid("parameters aren't for an H.265 stream"));
-        };
-        let p = InternalParameters::parse_vps_sps_pps(vps, sps, pps, false)?;
+        }
+        let p = InternalParameters::from_sets(parameters.parameter_sets(), false)?;
         Ok(Self::with_internal_parameters(Some(p)))
     }
 }
@@ -373,19 +295,23 @@ impl<Ctx: Clone> NalAnalyzer<Ctx> for Analyzer<Ctx> {
             return Err(Error::invalid("NAL unit shorter than its header"));
         };
         let hdr = nal::Header::try_from([h0, h1]).map_err(|e| Error::invalid(e.0))?;
-        let kind = ParameterSetKind::of(hdr).ok_or_else(|| {
-            Error::invalid(format!(
+        let Some(kind) = set_kind(hdr) else {
+            return Err(Error::invalid(format!(
                 "{:?} NAL unit isn't a parameter set",
                 hdr.unit_type()
-            ))
-        })?;
-        NewParams::note(
-            &mut self.pending,
-            kind,
-            self.parameters.as_ref().map(|p| kind.in_band(p)),
-            |b| crate::codec::h26x::set_matches(b, kind.tolerates_trailing_data(), [nal]),
-            || Bytes::copy_from_slice(nal),
-        );
+            )));
+        };
+        match nal::split(nal).and_then(|(hdr, bits)| nal::set_key(hdr, bits)) {
+            Ok((key, refers_to)) => NewParams::note(
+                &mut self.pending,
+                key,
+                refers_to,
+                self.parameters.as_ref().and_then(|p| p.in_band_set(key)),
+                |b| crate::codec::h26x::set_matches(b, tolerates_trailing_data(kind), [nal]),
+                || Bytes::copy_from_slice(nal),
+            ),
+            Err(e) => NewParams::note_invalid(&mut self.pending, e.to_string()),
+        }
         Ok(())
     }
 
@@ -788,12 +714,16 @@ impl<Ctx: Clone> Analyzer<Ctx> {
             None => None,
             Some(mut np) => match np.parsed.take() {
                 Some(p) => Some(p),
-                None => view.parse_new_params(&np)?,
+                None => view.parse_new_params(&np, au.meta.activate)?,
             },
         };
-        let mut has_new_parameters = new_params.is_some();
-        if new_params.is_some() {
-            self.parameters = new_params;
+        let mut has_new_parameters = false;
+        if let Some(p) = new_params {
+            has_new_parameters = self
+                .parameters
+                .as_ref()
+                .is_none_or(|o| o.generic_parameters != p.generic_parameters);
+            self.parameters = Some(p);
         }
 
         let missing_prefix = au.after_loss && au.meta.first_vcl_starts_picture != Some(true);
@@ -874,29 +804,58 @@ impl AuView<'_> {
         for nal in &self.nals[scanned_nals..] {
             let next_piece_idx = crate::to_usize(nal.next_piece_idx);
             let nal_pieces = &self.pieces[piece_idx..next_piece_idx];
-            if let Some(kind) = ParameterSetKind::of(nal.hdr) {
-                let in_band = self.parameters.as_ref().map(|p| kind.in_band(p));
-                let matches = |b: &[u8]| nal_matches(b, kind, nal.hdr, nal_pieces, buf);
-                let copy = || to_bytes(nal.hdr, nal.len, nal_pieces, buf);
-                if meta.seen_vcl {
-                    // A parameter set after the first slice is for a later
-                    // picture. Either it's a repeat, or it has a different id
-                    // than the active set and will be referred to later
-                    // (H.265 sections cited):
-                    // * a picture's slice segments all refer to the same PPS
-                    //   id (section 7.4.7.1).
-                    // * the active PPS's content can change only between
-                    //   pictures, and the active VPS's and SPS's only between
-                    //   coded video sequences (section 7.4.2.4.2).
-                    let base = meta
-                        .new_params
-                        .as_ref()
-                        .and_then(|np| np.get(kind))
-                        .map(|b| &b[..])
-                        .or(in_band);
-                    NewParams::note(&mut meta.deferred, kind, base, matches, copy);
-                } else {
-                    NewParams::note(&mut meta.new_params, kind, in_band, matches, copy);
+            if let Some(kind) = set_kind(nal.hdr) {
+                let key = nal::set_key(
+                    nal.hdr,
+                    h264_reader::rbsp::BitReader::new(h264_reader::rbsp::ByteReader::without_skip(
+                        crate::codec::h26x::PiecesReader::new(buf, nal_pieces, true),
+                    )),
+                );
+                match key {
+                    Ok((key, refers_to)) => {
+                        let in_band = self.parameters.as_ref().and_then(|p| p.in_band_set(key));
+                        let matches = |b: &[u8]| nal_matches(b, kind, nal.hdr, nal_pieces, buf);
+                        let copy = || to_bytes(nal.hdr, nal.len, nal_pieces, buf);
+                        if meta.seen_vcl {
+                            // A parameter set after the first slice is for a
+                            // later picture. Either it's a repeat, or it has a
+                            // different id than the active set and will be
+                            // referred to later (H.265 sections cited):
+                            // * a picture's slice segments all refer to the
+                            //   same PPS id (section 7.4.7.1).
+                            // * the active PPS's content can change only
+                            //   between pictures, and the active VPS's and
+                            //   SPS's only between coded video sequences
+                            //   (section 7.4.2.4.2).
+                            let base = meta
+                                .new_params
+                                .as_ref()
+                                .and_then(|np| np.get(key))
+                                .map(|b| &b[..])
+                                .or(in_band);
+                            NewParams::note(
+                                &mut meta.deferred,
+                                key,
+                                refers_to,
+                                base,
+                                matches,
+                                copy,
+                            );
+                        } else {
+                            NewParams::note(
+                                &mut meta.new_params,
+                                key,
+                                refers_to,
+                                in_band,
+                                matches,
+                                copy,
+                            );
+                        }
+                    }
+                    Err(e) if meta.seen_vcl => {
+                        NewParams::note_invalid(&mut meta.deferred, e.to_string())
+                    }
+                    Err(e) => NewParams::note_invalid(&mut meta.new_params, e.to_string()),
                 }
             }
             match nal.hdr.unit_type().unit_type_class() {
@@ -978,7 +937,45 @@ impl AuView<'_> {
         if let Some(np) = au.meta.new_params.as_mut()
             && np.parsed.is_none()
         {
-            np.parsed = self.parse_new_params(np).ok().flatten();
+            np.parsed = self.parse_new_params(np, None).ok().flatten();
+        }
+        let Some((hdr, pieces, complete)) = self.first_slice_nal(au) else {
+            au.meta.pic_refs_parsed = true;
+            return Ok(());
+        };
+        let mut r = h264_reader::rbsp::BitReader::new(h264_reader::rbsp::ByteReader::without_skip(
+            crate::codec::h26x::PiecesReader::new(buf, pieces, complete),
+        ));
+        let pps_id = match nal::slice_pps_id(hdr, &mut r) {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                // Not the first slice segment: the picture is missing its start.
+                au.meta.pic_refs_parsed = true;
+                return Ok(());
+            }
+            Err(nal::SliceError::Incomplete) => return Err(NeedMoreData),
+            Err(nal::SliceError::Invalid(e)) => {
+                debug!(error = %e, "Unable to parse slice segment header");
+                au.meta.pic_refs_parsed = true;
+                return Ok(());
+            }
+        };
+
+        // The PPS chooses the active SPS. If that's a different one than the
+        // parameters in effect, activate it.
+        let params = au
+            .meta
+            .new_params
+            .as_ref()
+            .and_then(|np| np.parsed.as_ref())
+            .or(self.parameters.as_ref());
+        if let Some(params) = params
+            && let Some(sps) = params.sps_of_pps(pps_id)
+            && sps != params.active_sps
+        {
+            au.meta.activate = Some(sps);
+            let np = au.meta.new_params.get_or_insert_default();
+            np.parsed = self.parse_new_params(np, Some(sps)).ok().flatten();
         }
         let params = au
             .meta
@@ -986,17 +983,13 @@ impl AuView<'_> {
             .as_ref()
             .and_then(|np| np.parsed.as_ref())
             .or(self.parameters.as_ref());
-        let (Some(params), Some((hdr, pieces, complete))) = (params, self.first_slice_nal(au))
-        else {
+        let Some(sp) = params.and_then(|p| p.slice_params(pps_id)) else {
+            debug!(pps_id, "Slice segment refers to an unknown PPS");
             au.meta.pic_refs_parsed = true;
             return Ok(());
         };
-        let sp = &params.slice_params;
-        let r = h264_reader::rbsp::BitReader::new(h264_reader::rbsp::ByteReader::without_skip(
-            crate::codec::h26x::PiecesReader::new(buf, pieces, complete),
-        ));
         match sp.parse_refs(hdr, r) {
-            Ok(_) => {} // `None` if not the first slice segment: missing its start.
+            Ok(_) => {}
             Err(nal::SliceError::Incomplete) => return Err(NeedMoreData),
             Err(nal::SliceError::Invalid(e)) => {
                 debug!(error = %e, "Unable to parse slice segment header")
@@ -1007,19 +1000,44 @@ impl AuView<'_> {
     }
 
     /// Parses new parameters, returning `None` if they're incomplete.
-    fn parse_new_params(&self, np: &NewParams) -> Result<Option<InternalParameters>, String> {
+    ///
+    /// `activate` is the SPS the frame's PPS refers to, if known.
+    fn parse_new_params(
+        &self,
+        np: &NewParams,
+        activate: Option<u32>,
+    ) -> Result<Option<InternalParameters>, String> {
+        if let Some(e) = &np.invalid {
+            return Err(e.clone());
+        }
         let old_ip = self.parameters.as_ref();
-        let (Some(vps_nal), Some(sps_nal), Some(pps_nal)) = (
-            np.vps.as_deref().or(old_ip.map(|p| &p.vps_nal[..])),
-            np.sps.as_deref().or(old_ip.map(|p| &p.sps_nal[..])),
-            np.pps.as_deref().or(old_ip.map(|p| &p.pps_nal[..])),
-        ) else {
+        let mut table = old_ip.map(|p| p.in_band.clone()).unwrap_or_default();
+        for set in &np.sets {
+            table.insert(set.clone());
+        }
+        let has = |kind, id| table.get(SetKey { kind, id }).is_some();
+        let active = activate
+            .or(old_ip
+                .map(|p| p.active_sps)
+                .filter(|&id| has(SetKind::Sps, id)))
+            .or_else(|| table.default_sps());
+        let complete = active.is_some_and(|id| {
+            let vps = table
+                .get(SetKey {
+                    kind: SetKind::Sps,
+                    id,
+                })
+                .map(|s| s.refers_to);
+            vps.is_some_and(|v| has(SetKind::Vps, v)) && table.ppss_of(id).next().is_some()
+        });
+        if !complete {
             return Ok(None);
-        };
+        }
         let seen_extra_trailing_data = old_ip.map(|o| o.seen_extra_trailing_data).unwrap_or(false);
-        InternalParameters::parse_vps_sps_pps(vps_nal, sps_nal, pps_nal, seen_extra_trailing_data)
-            .map(Some)
-            .map_err(|e| e.to_string())
+        let mut p = InternalParameters::from_table(table, active, seen_extra_trailing_data)
+            .map_err(|e| e.to_string())?;
+        p.carry_override(old_ip);
+        Ok(Some(p))
     }
 
     /// Calls `frame_start` for a frame which is still in progress, unless
@@ -1078,7 +1096,7 @@ impl AuView<'_> {
         {
             // On error, leave `parsed` empty; `finalize` will try again and
             // report the error.
-            np.parsed = self.parse_new_params(np).ok().flatten();
+            np.parsed = self.parse_new_params(np, au.meta.activate).ok().flatten();
         }
         let new_params = au
             .meta
@@ -1101,7 +1119,11 @@ impl AuView<'_> {
                     min_temporal_id_plus1,
                     new_params.or(self.parameters.as_ref()),
                 ),
-                has_new_parameters: new_params.is_some(),
+                has_new_parameters: new_params.is_some_and(|p| {
+                    self.parameters
+                        .as_ref()
+                        .is_none_or(|o| o.generic_parameters != p.generic_parameters)
+                }),
                 parameters: new_params
                     .or(self.parameters.as_ref())
                     .map(|p| &p.generic_parameters),
@@ -1194,14 +1216,14 @@ fn validate_order(nals: &[Nal], errs: &mut String) {
 /// see [`crate::codec::h26x::set_matches`].
 fn nal_matches(
     nal: &[u8],
-    kind: ParameterSetKind,
+    kind: SetKind,
     hdr: nal::Header,
     pieces: &[BufRange],
     buf: &MarkBuf,
 ) -> bool {
     crate::codec::h26x::set_matches(
         nal,
-        kind.tolerates_trailing_data(),
+        tolerates_trailing_data(kind),
         std::iter::once(&hdr[..]).chain(pieces.iter().flat_map(|piece| {
             let (s1, s2) = buf.split(piece.pos, crate::to_usize(piece.len)).slices();
             [s1, s2]
@@ -1230,7 +1252,7 @@ mod tests {
     use crate::codec::h26x::NalAnalyzer as _;
     use crate::codec::{
         Accumulate, FrameFormat, Loss, ParameterSetInsertion, VideoFrameEnd, VideoFrameStart,
-        VideoHandler, VideoParameters, VideoParametersCodec,
+        VideoHandler, VideoParameters,
     };
 
     /// An event delivered to [`Events`].
@@ -1504,10 +1526,11 @@ mod tests {
             frames: Vec<[(bool, Vec<u8>); 2]>,
         }
         fn sps_of(p: Option<&VideoParameters>) -> Vec<u8> {
-            match &p.expect("parameters").codec {
-                VideoParametersCodec::H265 { sps, .. } => sps.to_vec(),
-                _ => unreachable!(),
-            }
+            p.expect("parameters")
+                .parameter_sets()
+                .nth(1)
+                .unwrap()
+                .to_vec()
         }
         impl VideoHandler<u32> for ParamRecorder {
             fn frame_start(&mut self, fs: &mut VideoFrameStart<'_, u32>) -> Accumulate {

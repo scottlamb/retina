@@ -11,7 +11,7 @@
 
 use super::Error;
 #[cfg(any(feature = "h264", feature = "h265"))]
-use super::VideoParametersCodec;
+use super::VideoCodec;
 use super::{
     AudioParameters, AudioParametersCodec, FrameFormat, ParameterSetInsertion, PayloadFormat,
     Position, VideoFrameStart, VideoParameters,
@@ -508,10 +508,10 @@ impl VideoPacketizer {
     ) -> Result<Self, Error> {
         match &parameters.codec {
             #[cfg(feature = "h264")]
-            VideoParametersCodec::H264 { .. } => super::h264::Packetizer::new(parameters, options)
+            VideoCodec::H264 => super::h264::Packetizer::new(parameters, options)
                 .map(|p| Self(VideoPacketizerInner::H264(Box::new(p)))),
             #[cfg(feature = "h265")]
-            VideoParametersCodec::H265 { .. } => super::h265::Packetizer::new(parameters, options)
+            VideoCodec::H265 => super::h265::Packetizer::new(parameters, options)
                 .map(|p| Self(VideoPacketizerInner::H265(Box::new(p)))),
             _ => Err(Error::unsupported(format!(
                 "packetizing {} is unsupported",
@@ -829,13 +829,9 @@ pub(super) fn audio_payload_format(parameters: &AudioParameters) -> Option<Paylo
 pub(super) fn payload_format(parameters: &VideoParameters) -> Option<PayloadFormat> {
     match &parameters.codec {
         #[cfg(feature = "h264")]
-        VideoParametersCodec::H264 { .. } => {
-            super::h264::Packetizer::payload_format_for(parameters)
-        }
+        VideoCodec::H264 => super::h264::Packetizer::payload_format_for(parameters),
         #[cfg(feature = "h265")]
-        VideoParametersCodec::H265 { .. } => {
-            super::h265::Packetizer::payload_format_for(parameters)
-        }
+        VideoCodec::H265 => super::h265::Packetizer::payload_format_for(parameters),
         _ => None,
     }
 }

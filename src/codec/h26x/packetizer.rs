@@ -12,6 +12,8 @@
 
 use bytes::Bytes;
 
+use super::{KeyedSet, SetKey, SetKind, SetTable};
+
 use crate::codec::Error;
 use crate::codec::packetize::{PayloadLimits, serialize_extensions};
 use crate::codec::{
@@ -28,28 +30,28 @@ pub(crate) trait Codec {
     /// indicator), then the FU header.
     type FuHeader: AsRef<[u8]>;
 
-    /// The number of parameter sets: SPS and PPS for H.264; VPS, SPS, and PPS
-    /// for H.265.
-    const PARAMETER_SETS: usize;
-
-    /// For each of [`Codec::parameter_sets`], whether sets which differ only
-    /// in trailing data are equivalent; see [`super::set_matches`].
-    const TOLERATES_TRAILING_DATA: &'static [bool];
+    /// Returns whether sets of this kind which differ only in trailing data
+    /// are equivalent; see [`super::set_matches`].
+    fn tolerates_trailing_data(kind: SetKind) -> bool;
 
     /// Returns the parameter sets within `parameters`, in insertion order, or
     /// `None` if they're for a different codec.
     fn parameter_sets(parameters: &VideoParameters) -> Option<Vec<Bytes>>;
 
-    /// Returns parameters for the given parameter sets, in insertion order.
+    /// Returns parameters for the given parameter sets, in insertion order:
+    /// (for H.265) a VPS, an SPS, and the PPSs referring to it.
     fn parameters(sets: &[&[u8]]) -> Result<VideoParameters, crate::codec::Error>;
 
     /// Returns a description of the stream, with parameter sets as in
     /// [`Codec::parameter_sets`].
     fn payload_format(parameters: &VideoParameters, sets: &[Bytes]) -> PayloadFormat;
 
-    /// Returns the index into [`Codec::parameter_sets`] of a NAL with the
-    /// given header, if it's a parameter set.
-    fn parameter_set_index(hdr: Self::Header) -> Option<usize>;
+    /// Returns the kind of parameter set a NAL with the given header is, if
+    /// it's one Retina tracks.
+    fn set_kind(hdr: Self::Header) -> Option<SetKind>;
+
+    /// Returns a parameter set's key and the id of the set it refers to.
+    fn set_key(nal: &[u8]) -> Result<(SetKey, u32), String>;
 
     /// Returns why a NAL with the given header can't be packetized, if it
     /// can't, for reasons other than its F bit; see
@@ -126,9 +128,8 @@ pub(crate) struct Packetizer<C: Codec> {
     /// [`crate::codec::VideoPacketizer`].
     insertion_pending: bool,
 
-    /// Parameter sets supplied in-band but not yet applied, by index as in
-    /// [`Codec::parameter_sets`].
-    new_sets: Vec<Option<Vec<u8>>>,
+    /// Parameter sets supplied in-band but not yet applied, in order.
+    new_sets: Vec<Vec<u8>>,
 
     /// In-band parameter sets which couldn't be parsed, to pass through as-is
     /// at the next insertion point.
@@ -138,9 +139,9 @@ pub(crate) struct Packetizer<C: Codec> {
     /// after its insertion point.
     late_sets_delivered: bool,
 
-    /// The in-band parameter set currently being supplied, if any: its index
-    /// as in [`Codec::parameter_sets`] and its data so far, header included.
-    set_unit: Option<(usize, Vec<u8>)>,
+    /// The in-band parameter set currently being supplied, if any: its kind
+    /// and its data so far, header included.
+    set_unit: Option<(SetKind, Vec<u8>)>,
 
     /// True if in-band parameter sets couldn't be parsed, so as to log only
     /// once.
@@ -246,7 +247,7 @@ impl<C: Codec> Packetizer<C> {
             parameter_sets,
             parameters_changed: false,
             insertion_pending: false,
-            new_sets: vec![None; C::PARAMETER_SETS],
+            new_sets: Vec::new(),
             unparsed_sets: Vec::new(),
             late_sets_delivered: false,
             set_unit: None,
@@ -350,30 +351,110 @@ impl<C: Codec> Packetizer<C> {
         }
     }
 
+    /// Returns the parameter set with key `key` in effect after the in-band
+    /// sets supplied so far, if any.
+    fn current_set(&self, key: SetKey) -> Option<&[u8]> {
+        let has_key = |s: &&[u8]| C::set_key(s).is_ok_and(|(k, _)| k == key);
+        self.new_sets
+            .iter()
+            .rev()
+            .map(|s| &s[..])
+            .find(has_key)
+            .or_else(|| self.parameter_sets.iter().map(|s| &s[..]).find(has_key))
+    }
+
+    /// Returns true if `set` matches the set with the same key in effect.
+    fn set_unchanged(&self, set: &[u8]) -> bool {
+        let Ok((key, _)) = C::set_key(set) else {
+            return false;
+        };
+        self.current_set(key)
+            .is_some_and(|cur| super::set_matches(cur, C::tolerates_trailing_data(key.kind), [set]))
+    }
+
+    /// Returns parameters for the current sets updated by `new_sets`.
+    ///
+    /// A set replaces the one with the same key, as in a decoder. Without
+    /// parsing slices to learn which SPS each picture's PPS chooses, an SPS
+    /// with a new id is assumed to be the active one: the stream has moved
+    /// to it, so the previous SPS (and VPS) and their PPSs are dropped.
+    fn merge_sets(&self, new_sets: &[Vec<u8>]) -> Result<VideoParameters, Error> {
+        let keyed = |nal: &[u8]| -> Result<KeyedSet, Error> {
+            let (key, refers_to) = C::set_key(nal).map_err(Error::invalid)?;
+            Ok(KeyedSet {
+                key,
+                refers_to,
+                nal: Bytes::copy_from_slice(nal),
+            })
+        };
+        let mut table = SetTable::default();
+        let mut active_sps = None;
+        for set in &self.parameter_sets {
+            let set = keyed(set)?;
+            if set.key.kind == SetKind::Sps {
+                active_sps = Some(set.key.id);
+            }
+            table.insert(set);
+        }
+        for set in new_sets {
+            let set = keyed(set)?;
+            if set.key.kind == SetKind::Sps {
+                active_sps = Some(set.key.id);
+            }
+            table.insert(set);
+        }
+        let active_sps = active_sps.ok_or_else(|| Error::invalid("no SPS"))?;
+        let sps = table
+            .get(SetKey {
+                kind: SetKind::Sps,
+                id: active_sps,
+            })
+            .expect("active SPS is in the table");
+        let vps = table.get(SetKey {
+            kind: SetKind::Vps,
+            id: sps.refers_to,
+        });
+        let sets: Vec<&[u8]> = vps
+            .into_iter()
+            .chain([sps])
+            .chain(table.ppss_of(active_sps))
+            .map(|s| &s.nal[..])
+            .collect();
+        C::parameters(&sets)
+    }
+
     /// Applies in-band parameter sets supplied since the last call.
     ///
     /// If they can't be parsed, the parameters are unchanged, and (if
     /// `pass_through`) the sets are passed through at the next insertion
     /// point, so receivers still get them.
     fn apply_new_sets(&mut self, pass_through: bool) {
-        let new_sets = std::mem::replace(&mut self.new_sets, vec![None; C::PARAMETER_SETS]);
-        if !new_sets
-            .iter()
-            .zip(&self.parameter_sets)
-            .zip(C::TOLERATES_TRAILING_DATA)
-            .any(|((new, old), &tolerant)| {
-                new.as_ref()
-                    .is_some_and(|n| !super::set_matches(old, tolerant, [&n[..]]))
+        let new_sets = std::mem::take(&mut self.new_sets);
+        let changed = new_sets.iter().enumerate().any(|(i, set)| {
+            // Compare against what's in effect before this set: the current
+            // parameters, updated by the sets before it.
+            let Ok((key, _)) = C::set_key(set) else {
+                return true;
+            };
+            let before = new_sets[..i]
+                .iter()
+                .rev()
+                .map(|s| &s[..])
+                .find(|s| C::set_key(s).is_ok_and(|(k, _)| k == key))
+                .or_else(|| {
+                    self.parameter_sets
+                        .iter()
+                        .map(|s| &s[..])
+                        .find(|s| C::set_key(s).is_ok_and(|(k, _)| k == key))
+                });
+            !before.is_some_and(|b| {
+                super::set_matches(b, C::tolerates_trailing_data(key.kind), [&set[..]])
             })
-        {
+        });
+        if !changed {
             return;
         }
-        let merged: Vec<&[u8]> = new_sets
-            .iter()
-            .zip(&self.parameter_sets)
-            .map(|(new, old)| new.as_deref().unwrap_or(&old[..]))
-            .collect();
-        match C::parameters(&merged) {
+        match self.merge_sets(&new_sets) {
             Ok(p) => self
                 .set_parameters(&p)
                 .expect("parameters from parameter sets are for the same codec"),
@@ -387,7 +468,7 @@ impl<C: Codec> Packetizer<C> {
                     self.seen_unparsed_sets = true;
                 }
                 if pass_through {
-                    self.unparsed_sets.extend(new_sets.into_iter().flatten());
+                    self.unparsed_sets.extend(new_sets);
                 }
             }
         }
@@ -400,21 +481,13 @@ impl<C: Codec> Packetizer<C> {
     /// can't be moved before the NALs already delivered; it's applied when
     /// the frame ends.
     fn end_set_unit(&mut self, sink: &mut impl PayloadSink) {
-        let (i, set) = self.set_unit.take().expect("set unit in progress");
+        let (_, set) = self.set_unit.take().expect("set unit in progress");
         let late = !self.insertion_pending && !self.dropping_frame;
-        if late
-            && !super::set_matches(
-                self.new_sets[i]
-                    .as_deref()
-                    .unwrap_or(&self.parameter_sets[i][..]),
-                C::TOLERATES_TRAILING_DATA[i],
-                [&set[..]],
-            )
-        {
+        if late && !self.set_unchanged(&set) {
             self.push_nal(Position::Complete, &[&set], sink);
             self.late_sets_delivered |= !self.dropping_frame;
         }
-        self.new_sets[i] = Some(set);
+        self.new_sets.push(set);
     }
 
     /// Returns why a NAL with the given header can't be packetized, if it
@@ -471,9 +544,9 @@ impl<C: Codec> Packetizer<C> {
                 self.end_set_unit(sink);
             }
             let hdr = Self::header(data);
-            if let Some(i) = hdr
+            if let Some(kind) = hdr
                 .filter(|&h| Self::invalid_header(h).is_none())
-                .and_then(C::parameter_set_index)
+                .and_then(C::set_kind)
             {
                 if self.nal.is_some() {
                     self.misuse(
@@ -482,7 +555,7 @@ impl<C: Codec> Packetizer<C> {
                     self.end_nal(sink);
                 }
                 self.discarding_unit = false;
-                self.set_unit = Some((i, data.concat()));
+                self.set_unit = Some((kind, data.concat()));
                 if position.is_last() {
                     self.end_set_unit(sink);
                 }

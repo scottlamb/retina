@@ -981,6 +981,80 @@ impl From<Error> for SliceError {
     }
 }
 
+/// Reads a slice segment header's `slice_pic_parameter_set_id`, or returns
+/// `None` if it isn't its picture's first slice segment. Continue with
+/// [`SliceParams::parse_refs`].
+pub(crate) fn slice_pps_id<R: BitRead>(hdr: Header, r: &mut R) -> Result<Option<u32>, SliceError> {
+    if !r.read_bit("first_slice_segment_in_pic_flag")? {
+        return Ok(None);
+    }
+    if (16..=23).contains(&u8::from(hdr.unit_type())) {
+        r.skip(1, "no_output_of_prior_pics_flag")?;
+    }
+    let id = r.read_ue("slice_pic_parameter_set_id")?;
+    if id > 63 {
+        return Err(Error("slice_pic_parameter_set_id must be in [0, 63]".to_owned()).into());
+    }
+    Ok(Some(id))
+}
+
+/// Returns a parameter set's key and the id of the set it refers to (an
+/// SPS's VPS, a PPS's SPS; 0 for a VPS), from its header and RBSP.
+pub(crate) fn set_key<R: BitRead>(
+    hdr: Header,
+    mut r: R,
+) -> Result<(crate::codec::h26x::SetKey, u32), Error> {
+    use crate::codec::h26x::{SetKey, SetKind};
+    Ok(match hdr.unit_type() {
+        UnitType::VpsNut => (
+            SetKey {
+                kind: SetKind::Vps,
+                id: r.read::<4, u32>("vps_video_parameter_set_id")?,
+            },
+            0,
+        ),
+        UnitType::SpsNut => {
+            let vps_id = r.read::<4, u32>("sps_video_parameter_set_id")?;
+            let max_sub_layers_minus1: u8 = r.read::<3, _>("sps_max_sub_layers_minus1")?;
+            if max_sub_layers_minus1 > 6 {
+                return Err(Error(
+                    "sps_max_sub_layers_minus1 must be in [0, 6]".to_owned(),
+                ));
+            }
+            r.skip(1, "sps_temporal_id_nesting_flag")?;
+            ProfileTierLevel::from_bits(&mut r, true, max_sub_layers_minus1)?;
+            let id = r.read_ue("sps_seq_parameter_set_id")?;
+            if id > 15 {
+                return Err(Error(
+                    "sps_seq_parameter_set_id must be in [0, 15]".to_owned(),
+                ));
+            }
+            (
+                SetKey {
+                    kind: SetKind::Sps,
+                    id,
+                },
+                vps_id,
+            )
+        }
+        UnitType::PpsNut => {
+            let id = r.read_ue("pps_pic_parameter_set_id")?;
+            let sps_id = r.read_ue("pps_seq_parameter_set_id")?;
+            if id > 63 || sps_id > 15 {
+                return Err(Error("PPS ids out of range".to_owned()));
+            }
+            (
+                SetKey {
+                    kind: SetKind::Pps,
+                    id,
+                },
+                sps_id,
+            )
+        }
+        t => return Err(Error(format!("{t:?} isn't a parameter set"))),
+    })
+}
+
 /// Returns `Ceil(Log2(n))`.
 fn ceil_log2(n: usize) -> u32 {
     usize::BITS - (n.max(1) - 1).leading_zeros()
@@ -998,22 +1072,13 @@ impl SliceParams {
         }
     }
 
-    /// Parses a slice segment header through its long-term references.
-    ///
-    /// Returns `None` if this isn't the picture's first slice segment.
+    /// Parses the rest of a first slice segment header, after
+    /// [`slice_pps_id`], through its long-term references.
     pub(crate) fn parse_refs<R: BitRead>(
         &self,
         hdr: Header,
         mut r: R,
-    ) -> Result<Option<SliceRefs>, SliceError> {
-        let t = u8::from(hdr.unit_type());
-        if !r.read_bit("first_slice_segment_in_pic_flag")? {
-            return Ok(None);
-        }
-        if (16..=23).contains(&t) {
-            r.skip(1, "no_output_of_prior_pics_flag")?;
-        }
-        let _ = r.read_ue("slice_pic_parameter_set_id")?;
+    ) -> Result<SliceRefs, SliceError> {
         // The first slice segment has no `dependent_slice_segment_flag` or
         // `slice_segment_address`.
         r.skip(
@@ -1034,7 +1099,7 @@ impl SliceParams {
             long_term: [LongTermRef::default(); MAX_LONG_TERM_REF_PICS],
         };
         if matches!(hdr.unit_type(), UnitType::IdrWRadl | UnitType::IdrNLp) {
-            return Ok(Some(out));
+            return Ok(out);
         }
         let log2_max_lsb = u32::from(self.log2_max_pic_order_cnt_lsb);
         out.pic_order_cnt_lsb = r.read_var(log2_max_lsb, "slice_pic_order_cnt_lsb")?;
@@ -1104,7 +1169,7 @@ impl SliceParams {
             }
             out.num_long_term = total as u8;
         }
-        Ok(Some(out))
+        Ok(out)
     }
 }
 

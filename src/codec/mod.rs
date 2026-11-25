@@ -361,7 +361,12 @@ pub struct VideoParameters {
     /// The codec, for internal use in sample entry construction.
     ///
     /// This is more straightforward than reparsing the RFC 6381 codec string.
-    codec: VideoParametersCodec,
+    codec: VideoCodec,
+
+    /// For H.264 and H.265, the parameter sets as raw NAL units, in the order
+    /// they're inserted in-band: (for H.265) VPS, then SPS, then PPS. Empty
+    /// for other codecs.
+    parameter_sets: Box<[Bytes]>,
 }
 
 /// Public for fuzz testing.
@@ -392,8 +397,9 @@ impl VideoParameters {
     ///
     /// Each set is a raw NAL unit, as in [`VideoParameters::parameter_sets`]:
     /// it includes its NAL header, with no start code or length prefix. They
-    /// may be in any order. Currently this requires exactly one SPS and one
-    /// PPS; a future version may accept several of each (with distinct ids).
+    /// may be in any order. They must be exactly one SPS and one or more PPSs
+    /// referring to it, with distinct ids: the sets in effect for a stream
+    /// while that SPS is active.
     ///
     /// Returns an error if the sets are invalid.
     #[cfg(feature = "h264")]
@@ -405,8 +411,8 @@ impl VideoParameters {
 
     /// Returns parameters for the given H.265 parameter sets.
     ///
-    /// As in [`VideoParameters::from_h264_parameter_sets`], but this
-    /// currently requires exactly one VPS, one SPS, and one PPS.
+    /// As in [`VideoParameters::from_h264_parameter_sets`], plus exactly one
+    /// VPS, the one the SPS refers to.
     #[cfg(feature = "h265")]
     pub fn from_h265_parameter_sets<'a>(
         sets: impl IntoIterator<Item = &'a [u8]>,
@@ -488,16 +494,18 @@ impl VideoParameters {
 
     /// Returns the parameter sets, as raw NAL units.
     ///
-    /// For H.264, these are the SPS and PPS; for H.265, the VPS, SPS, and
-    /// PPS. Each includes its NAL header, with no start code or length prefix.
-    /// They're in the order a packetizer or depacketizer inserts them in-band.
+    /// For H.264, these are the active SPS and every PPS referring to it; for
+    /// H.265, the active VPS and SPS and every PPS referring to it. A stream
+    /// may have several PPSs (with distinct ids), each picture choosing one;
+    /// a decoder needs them all. Each includes its NAL header, with no start
+    /// code or length prefix. They're in the order a packetizer or
+    /// depacketizer inserts them in-band: (VPS,) SPS, then PPSs in id order.
     /// Other codecs have none.
     ///
-    /// Currently there's exactly one of each type, but a future version may
-    /// support streams with several (with distinct ids), so look at each NAL
-    /// header to find the type rather than relying on position. To insert the
-    /// parameter sets in-band yourself, [`VideoParameters::extra_data`] with
-    /// [`h26x::Framing::AnnexB`] returns them already framed.
+    /// Look at each NAL header to find the type rather than relying on
+    /// position. To insert the parameter sets in-band yourself,
+    /// [`VideoParameters::extra_data`] with [`h26x::Framing::AnnexB`] returns
+    /// them already framed.
     ///
     /// Any data following an SPS's `rbsp_trailing_bits`, or an H.265 PPS's,
     /// is dropped. Some cameras send such data, varying it from one
@@ -505,14 +513,7 @@ impl VideoParameters {
     /// aren't parameter changes. (An H.264 PPS's syntax gives trailing data
     /// meaning, and an H.265 VPS isn't parsed, so they're kept as is.)
     pub fn parameter_sets(&self) -> impl Iterator<Item = &[u8]> {
-        let sets: [Option<&Bytes>; 3] = match &self.codec {
-            #[cfg(feature = "h264")]
-            VideoParametersCodec::H264 { sps, pps } => [Some(sps), Some(pps), None],
-            #[cfg(feature = "h265")]
-            VideoParametersCodec::H265 { vps, sps, pps } => [Some(vps), Some(sps), Some(pps)],
-            VideoParametersCodec::Jpeg => [None; 3],
-        };
-        sets.into_iter().flatten().map(|s| &s[..])
+        self.parameter_sets.iter().map(|s| &s[..])
     }
 
     /// Returns the codec-specific "extra data" to feed to a decoder (such as
@@ -560,53 +561,33 @@ impl std::fmt::Debug for VideoParameters {
     }
 }
 
-/// The codec of a [`VideoParameters`], with its codec-specific parameters.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum VideoParametersCodec {
+/// The codec of a [`VideoParameters`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum VideoCodec {
     #[cfg(feature = "h264")]
-    H264 {
-        sps: Bytes,
-        pps: Bytes,
-    },
+    H264,
     #[cfg(feature = "h265")]
-    H265 {
-        vps: Bytes,
-        sps: Bytes,
-        pps: Bytes,
-    },
+    H265,
     Jpeg,
 }
 
-impl std::fmt::Debug for VideoParametersCodec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl VideoCodec {
+    fn visual_sample_entry_box_type(self) -> [u8; 4] {
         match self {
             #[cfg(feature = "h264")]
-            Self::H264 { sps, pps } => f
-                .debug_struct("H264")
-                .field("sps", &crate::hex::LimitedHex::new(sps, 256))
-                .field("pps", &crate::hex::LimitedHex::new(pps, 256))
-                .finish(),
+            VideoCodec::H264 => *b"avc1",
             #[cfg(feature = "h265")]
-            Self::H265 { vps, sps, pps } => f
-                .debug_struct("H265")
-                .field("vps", &crate::hex::LimitedHex::new(vps, 256))
-                .field("sps", &crate::hex::LimitedHex::new(sps, 256))
-                .field("pps", &crate::hex::LimitedHex::new(pps, 256))
-                .finish(),
-            Self::Jpeg => write!(f, "Jpeg"),
+            VideoCodec::H265 => *b"hvc1",
+            VideoCodec::Jpeg => *b"mp4v",
         }
     }
 }
 
-impl VideoParametersCodec {
-    fn visual_sample_entry_box_type(&self) -> [u8; 4] {
-        match self {
-            #[cfg(feature = "h264")]
-            VideoParametersCodec::H264 { .. } => *b"avc1",
-            #[cfg(feature = "h265")]
-            VideoParametersCodec::H265 { .. } => *b"hvc1",
-            VideoParametersCodec::Jpeg => *b"mp4v",
-        }
+impl VideoParameters {
+    /// Returns the parameter sets, if these parameters are for `codec`.
+    #[cfg(any(feature = "h264", feature = "h265"))]
+    pub(crate) fn sets_for(&self, codec: VideoCodec) -> Option<&[Bytes]> {
+        (self.codec == codec).then_some(&self.parameter_sets[..])
     }
 }
 
@@ -663,18 +644,18 @@ impl VideoSampleEntryBuilder<'_> {
                 // Codec-specific portion.
                 match self.params.codec {
                     #[cfg(feature = "h264")]
-                    VideoParametersCodec::H264 { .. } => {
+                    VideoCodec::H264 => {
                         write_mp4_box!(&mut buf, *b"avcC", {
                             buf.extend_from_slice(&self.params.decoder_config_record);
                         });
                     }
                     #[cfg(feature = "h265")]
-                    VideoParametersCodec::H265 { .. } => {
+                    VideoCodec::H265 => {
                         write_mp4_box!(&mut buf, *b"hvcC", {
                             buf.extend_from_slice(&self.params.decoder_config_record);
                         });
                     }
-                    VideoParametersCodec::Jpeg => {
+                    VideoCodec::Jpeg => {
                         jpeg::append_esds(&mut buf);
                     }
                 }

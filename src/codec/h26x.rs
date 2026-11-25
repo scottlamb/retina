@@ -20,6 +20,7 @@ pub(crate) use analyzer::NalAnalyzer;
 #[cfg(feature = "unstable-codec-analyzer")]
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-codec-analyzer")))]
 pub use analyzer::NalAnalyzer;
+pub(crate) use analyzer::NewParams;
 
 /// H.264 or H.265, for code shared between them.
 #[derive(Copy, Clone, Debug)]
@@ -31,80 +32,113 @@ pub(crate) enum Codec {
 }
 
 impl Codec {
-    const fn num_sets(self) -> usize {
-        match self {
-            #[cfg(feature = "h264")]
-            Codec::H264 => 2,
-            #[cfg(feature = "h265")]
-            Codec::H265 => 3,
-        }
-    }
-
-    /// Returns the index of a parameter set NAL unit, in the order
-    /// [`Codec::parameters`] expects, or `None` if `nal` isn't a parameter set.
-    fn set_index(self, nal: &[u8]) -> Option<usize> {
-        match self {
-            #[cfg(feature = "h264")]
-            Codec::H264 => match nal.first()? & 0b1_1111 {
-                7 => Some(0),
-                8 => Some(1),
-                _ => None,
-            },
-            #[cfg(feature = "h265")]
-            Codec::H265 => match nal.get(..2)?[0] >> 1 & 0b11_1111 {
-                32 => Some(0),
-                33 => Some(1),
-                34 => Some(2),
-                _ => None,
-            },
-        }
-    }
-
-    fn parameters(
-        self,
-        sets: &[&[u8]],
-    ) -> Result<crate::codec::VideoParameters, crate::codec::Error> {
-        match self {
-            #[cfg(feature = "h264")]
-            Codec::H264 => crate::codec::h264::parameters_from_sets(sets),
-            #[cfg(feature = "h265")]
-            Codec::H265 => crate::codec::h265::parameters_from_sets(sets),
-        }
-    }
-
     /// Returns parameters for the given parameter sets, in any order.
     ///
-    /// Currently requires exactly one of each type.
+    /// They must be exactly one SPS (and for H.265, one VPS) and one or more
+    /// PPSs referring to it, with distinct ids.
     pub(crate) fn parameters_from_unordered_sets<'s>(
         self,
         sets: impl IntoIterator<Item = &'s [u8]>,
     ) -> Result<crate::codec::VideoParameters, crate::codec::Error> {
-        use crate::codec::Error;
-        let mut ordered: [Option<&[u8]>; 3] = [None; 3];
-        for set in sets {
-            let hex = crate::hex::LimitedHex::new(set, 64);
-            let Some(i) = self.set_index(set) else {
-                return Err(Error::invalid(format!("not a parameter set: {hex}")));
-            };
-            if ordered[i].replace(set).is_some() {
-                return Err(Error::unsupported(format!(
-                    "multiple parameter sets of the same type are currently unsupported: {hex}"
-                )));
-            }
+        let sets: Vec<&[u8]> = sets.into_iter().collect();
+        match self {
+            #[cfg(feature = "h264")]
+            Codec::H264 => crate::codec::h264::parameters_from_sets(&sets),
+            #[cfg(feature = "h265")]
+            Codec::H265 => crate::codec::h265::parameters_from_sets(&sets),
         }
-        let ordered = &ordered[..self.num_sets()];
-        let Some(sets) = ordered.iter().copied().collect::<Option<Vec<_>>>() else {
-            return Err(Error::invalid(format!(
-                "expected {}",
-                match self {
-                    #[cfg(feature = "h264")]
-                    Codec::H264 => "an SPS and a PPS",
-                    #[cfg(feature = "h265")]
-                    Codec::H265 => "a VPS, an SPS, and a PPS",
-                }
-            )));
+    }
+}
+
+/// A parameter set's kind, ordered as parameter sets are inserted in-band.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum SetKind {
+    /// An H.265 video parameter set.
+    Vps,
+    Sps,
+    Pps,
+}
+
+/// A parameter set's kind and id.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct SetKey {
+    pub(crate) kind: SetKind,
+    pub(crate) id: u32,
+}
+
+/// A parameter set NAL unit (header included), with its key and the id of
+/// the set it refers to: a PPS's SPS, or an H.265 SPS's VPS (0 for others).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct KeyedSet {
+    pub(crate) key: SetKey,
+    pub(crate) refers_to: u32,
+    pub(crate) nal: bytes::Bytes,
+}
+
+/// Parameter sets by key, as a decoder stores them (H.264 section 7.4.1.2.1,
+/// H.265 section 7.4.2.4.2): a set replaces the one with the same kind and
+/// id, and leaves others in place.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct SetTable(Vec<KeyedSet>);
+
+impl SetTable {
+    /// Returns a table of `sets`, or an error naming a key repeated.
+    pub(crate) fn from_distinct(sets: Vec<KeyedSet>) -> Result<Self, SetKey> {
+        let mut t = SetTable(sets);
+        t.0.sort_by_key(|s| s.key);
+        if let Some(w) = t.0.windows(2).find(|w| w[0].key == w[1].key) {
+            return Err(w[0].key);
+        }
+        Ok(t)
+    }
+
+    pub(crate) fn get(&self, key: SetKey) -> Option<&KeyedSet> {
+        self.0
+            .binary_search_by_key(&key, |s| s.key)
+            .ok()
+            .map(|i| &self.0[i])
+    }
+
+    /// Stores `set`, replacing any with the same key.
+    pub(crate) fn insert(&mut self, set: KeyedSet) {
+        match self.0.binary_search_by_key(&set.key, |s| s.key) {
+            Ok(i) => self.0[i] = set,
+            Err(i) => self.0.insert(i, set),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &KeyedSet> {
+        self.0.iter()
+    }
+
+    /// Returns the PPSs referring to SPS `sps_id`, in id order.
+    pub(crate) fn ppss_of(&self, sps_id: u32) -> impl Iterator<Item = &KeyedSet> {
+        self.0
+            .iter()
+            .filter(move |s| s.key.kind == SetKind::Pps && s.refers_to == sps_id)
+    }
+
+    /// Returns the SPS to treat as active absent a slice saying otherwise:
+    /// the lowest-id SPS that a PPS refers to, or else the lowest-id SPS.
+    pub(crate) fn default_sps(&self) -> Option<u32> {
+        let has_sps = |id| {
+            self.get(SetKey {
+                kind: SetKind::Sps,
+                id,
+            })
+            .is_some()
         };
-        self.parameters(&sets)
+        self.0
+            .iter()
+            .filter(|s| s.key.kind == SetKind::Pps && has_sps(s.refers_to))
+            .map(|s| s.refers_to)
+            .min()
+            .or_else(|| {
+                self.0
+                    .iter()
+                    .find(|s| s.key.kind == SetKind::Sps)
+                    .map(|s| s.key.id)
+            })
     }
 }
 

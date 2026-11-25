@@ -3,7 +3,10 @@
 
 //! [`NalAnalyzer`], the interface of the H.264 and H.265 analyzers.
 
+use bytes::Bytes;
+
 use crate::buf::MarkBuf;
+use crate::codec::h26x::{KeyedSet, SetKey};
 use crate::codec::{Error, VideoHandler, VideoParameters};
 
 /// Analyzes H.264 or H.265 access units (frames), regardless of how they're
@@ -238,4 +241,93 @@ pub trait NalAnalyzer<Ctx> {
     ///
     /// Frames are then undecodable until the next random access point.
     fn discontinuity(&mut self, ctx: &Ctx, handler: &mut dyn VideoHandler<Ctx>);
+}
+
+/// Parameter sets which differ from an analyzer's parameters, to take effect
+/// at a later slice, and the parameters `P` parsed from them.
+#[derive(Debug)]
+pub(crate) struct NewParams<P> {
+    /// Sets which differ from the analyzer's in-band sets.
+    pub(crate) sets: Vec<KeyedSet>,
+
+    /// Why a parameter set's key couldn't be parsed, if one couldn't. This
+    /// makes the access unit that consumes these sets corrupt.
+    pub(crate) invalid: Option<String>,
+
+    /// Parameters parsed from the above when the frame started, to be
+    /// committed when it ends. Reset if another parameter set arrives.
+    pub(crate) parsed: Option<P>,
+}
+
+impl<P> Default for NewParams<P> {
+    fn default() -> Self {
+        Self {
+            sets: Vec::new(),
+            invalid: None,
+            parsed: None,
+        }
+    }
+}
+
+impl<P> NewParams<P> {
+    pub(crate) fn get(&self, key: SetKey) -> Option<&Bytes> {
+        self.sets.iter().find(|s| s.key == key).map(|s| &s.nal)
+    }
+
+    /// Returns a copy of the parameter sets, without parsed parameters.
+    pub(crate) fn sets(&self) -> Box<Self> {
+        Box::new(NewParams {
+            sets: self.sets.clone(),
+            invalid: self.invalid.clone(),
+            parsed: None,
+        })
+    }
+
+    /// Notes a parameter set whose key couldn't be parsed.
+    pub(crate) fn note_invalid(slot: &mut Option<Box<Self>>, error: String) {
+        let np = slot.get_or_insert_default();
+        np.invalid.get_or_insert(error);
+        np.parsed = None;
+    }
+
+    /// Records a parameter set with the given key in `slot`, which holds
+    /// changes relative to `base`, the set with that key in effect before
+    /// them.
+    ///
+    /// `matches` compares the parameter set to stored bytes; `copy` copies it.
+    /// A repeat of the latest set with this key changes nothing, and a
+    /// repeat of `base` undoes a change.
+    pub(crate) fn note(
+        slot: &mut Option<Box<Self>>,
+        key: SetKey,
+        refers_to: u32,
+        base: Option<&[u8]>,
+        matches: impl Fn(&[u8]) -> bool,
+        copy: impl FnOnce() -> Bytes,
+    ) {
+        let latest = slot.as_ref().and_then(|np| np.get(key)).map(|b| &b[..]);
+        if latest.or(base).is_some_and(&matches) {
+            return;
+        }
+        if latest.is_some() && base.is_some_and(&matches) {
+            let np = slot.as_mut().expect("latest is from slot");
+            np.sets.retain(|s| s.key != key);
+            np.parsed = None;
+            if np.sets.is_empty() && np.invalid.is_none() {
+                *slot = None;
+            }
+            return;
+        }
+        let np = slot.get_or_insert_default();
+        let set = KeyedSet {
+            key,
+            refers_to,
+            nal: copy(),
+        };
+        match np.sets.iter_mut().find(|s| s.key == key) {
+            Some(s) => *s = set,
+            None => np.sets.push(set),
+        }
+        np.parsed = None;
+    }
 }

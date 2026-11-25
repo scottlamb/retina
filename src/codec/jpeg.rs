@@ -721,7 +721,8 @@ impl<Ctx: Clone> Depacketizer<Ctx> {
                 decoder_config_record: Bytes::new(),
                 #[cfg(any(feature = "h264", feature = "h265"))]
                 annex_b_parameter_sets: Bytes::new(),
-                codec: super::VideoParametersCodec::Jpeg,
+                codec: super::VideoCodec::Jpeg,
+                parameter_sets: Box::default(),
             }),
         };
         let accumulate = handler.frame_start(&mut VideoFrameStart {
