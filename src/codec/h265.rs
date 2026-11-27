@@ -560,10 +560,11 @@ impl FrameEndBody<'_> {
     fn prepend_params(&self, format: super::FrameFormat) -> Option<Vec<&[u8]>> {
         use super::ParameterSetInsertion;
         let prepend = match format.parameter_set_insertion {
+            // `has_new_parameters` is only at a random access point, or at the
+            // first frame with parameters.
             ParameterSetInsertion::EachKeyFrame => {
                 self.is_random_access_point || self.has_new_parameters
             }
-            ParameterSetInsertion::OnChange => self.has_new_parameters,
             ParameterSetInsertion::Never => false,
         };
         if !prepend {
@@ -2598,7 +2599,7 @@ mod packetizer_tests {
         let vps_b = b64("QAEMAf//AWAAAAMAkAAAAwAAAwA/LAwAAgAAAwAoAAIAAgACgA==");
         let sps_b = b64("QgEBAWAAAAMAkAAAAwAAAwA/oAUCAXFlLkkyS7I=");
         let pps_b = b64("RAHA8vAzJA==");
-        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        let mut p = packetizer(ParameterSetInsertion::EachKeyFrame);
         let mut r = Recorder::default();
         let mut data = Vec::new();
         for nal in [&vps_b[..], &sps_b, &pps_b, b"\x26\x01idr"] {
@@ -2624,7 +2625,7 @@ mod packetizer_tests {
              sprop-sps=QgEBAWAAAAMAkAAAAwAAAwA/oAUCAXFlLkkyS7I=;sprop-pps=RAHA8vAzJA=="
         );
 
-        // Repeated parameter sets aren't a change, so they aren't inserted.
+        // Repeated parameter sets are inserted once, not duplicated.
         p.push_frame(
             frame(1, true),
             crate::codec::h26x::Framing::AnnexB,
@@ -2632,7 +2633,7 @@ mod packetizer_tests {
             &mut r,
         )
         .unwrap();
-        assert_eq!(r.take(), [rec(true, true, b"\x26\x01idr")]);
+        assert_eq!(r.take(), [rec(true, true, &expected)]);
     }
 
     /// As with H.264, in-band parameter sets supplied via `push_unit` are
@@ -2643,7 +2644,7 @@ mod packetizer_tests {
         let sps_b = b64("QgEBAWAAAAMAkAAAAwAAAwA/oAUCAXFlLkkyS7I=");
         let pps_b = b64("RAHA8vAzJA==");
         let au = [&b"\x46\x01\x50"[..], &vps_b, &sps_b, &pps_b, b"\x26\x01idr"];
-        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        let mut p = packetizer(ParameterSetInsertion::EachKeyFrame);
         let mut r = Recorder::default();
         p.start_frame(frame(0, true), &mut r);
         for nal in au {

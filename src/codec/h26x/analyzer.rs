@@ -6,7 +6,7 @@
 use bytes::Bytes;
 
 use crate::buf::MarkBuf;
-use crate::codec::h26x::{KeyedSet, SetKey};
+use crate::codec::h26x::{KeyedSet, SetKey, SetKind, SetTable};
 use crate::codec::{Error, VideoHandler, VideoParameters};
 
 /// Analyzes H.264 or H.265 access units (frames), regardless of how they're
@@ -55,6 +55,13 @@ use crate::codec::{Error, VideoHandler, VideoParameters};
 /// parameters. (A parameter set there can't be for the current picture; see
 /// H.264 sections 7.4.1.2.1 and 7.4.3, and H.265 sections 7.4.2.4.2 and
 /// 7.4.7.1.)
+///
+/// Parameters change only at random access points, or at the first frame
+/// with parameters. A frame which isn't a random access point and follows a
+/// change is reported as
+/// [`crate::codec::LossReason::ParametersChangedMidGop`], and so is each
+/// frame after it until the next random access point, which presents the
+/// change. A repeat of a set already in effect isn't a change.
 ///
 /// ```
 /// # #[cfg(feature = "unstable-codec-analyzer")]
@@ -283,6 +290,28 @@ impl<P> NewParams<P> {
             invalid: self.invalid.clone(),
             parsed: None,
         })
+    }
+
+    /// Describes these sets relative to `base`, the sets in effect before
+    /// them, for logging: for example, "PPS 0 replaced, PPS 1 added".
+    pub(crate) fn describe(&self, base: Option<&SetTable>) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for s in &self.sets {
+            let kind = match s.key.kind {
+                SetKind::Vps => "VPS",
+                SetKind::Sps => "SPS",
+                SetKind::Pps => "PPS",
+            };
+            let how = if base.and_then(|b| b.get(s.key)).is_some() {
+                "replaced"
+            } else {
+                "added"
+            };
+            let sep = if out.is_empty() { "" } else { ", " };
+            let _ = write!(out, "{sep}{kind} {} {how}", s.key.id);
+        }
+        out
     }
 
     /// Applies `later`, changes relative to these, to these.

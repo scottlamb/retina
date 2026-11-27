@@ -155,7 +155,8 @@ impl<'a> Collector<'a> {
             LossReason::Corrupt(c) => self.pending.items.push_back(Err(c.to_string())),
             reason @ (LossReason::TooLarge { .. }
             | LossReason::Evicted
-            | LossReason::MissingParameters) => {
+            | LossReason::MissingParameters
+            | LossReason::ParametersChangedMidGop) => {
                 self.pending.items.push_back(Err(format!("{reason:?}")))
             }
         }

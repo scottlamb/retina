@@ -209,7 +209,7 @@ pub use packetize::{
 /// ```
 /// use retina::codec::{FrameFormat, ParameterSetInsertion};
 /// const FORMAT: FrameFormat =
-///     FrameFormat::SIMPLE.with_parameter_set_insertion(ParameterSetInsertion::OnChange);
+///     FrameFormat::SIMPLE.with_parameter_set_insertion(ParameterSetInsertion::Never);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -292,19 +292,31 @@ impl FrameFormat {
 ///
 /// Either way, they're also available out of band via [`VideoParameters`]
 /// (and, for an RTP stream, the SDP; see [`VideoPacketizer::payload_format`]).
+///
+/// Parameters change only at random access points (key frames). A
+/// depacketizer reports frames which follow a mid-GOP change as lost, with
+/// [`LossReason::ParametersChangedMidGop`], until the next random access
+/// point presents it; a packetizer drops them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ParameterSetInsertion {
-    /// Insert at each key frame (random access point), and at any frame
-    /// that changes the parameters. Default.
+    /// Before each random access point (key frame), every parameter set in
+    /// its [`VideoParameters`]. Default.
+    ///
+    /// The result is self-contained: a decoder can start at any random
+    /// access point without out-of-band parameters, and recovers at the next
+    /// one if it lost a parameter set. A depacketizer also inserts them
+    /// before the first frame with parameters, if that isn't a random access
+    /// point.
     #[default]
     EachKeyFrame,
 
-    /// Insert only at frames that change the parameters, whether or not
-    /// they're key frames.
-    OnChange,
-
-    /// Never insert in-band.
+    /// Never. The parameters travel out of band: in an `avc1`/`hvc1` sample
+    /// entry, a WebCodecs `description`, or SDP.
+    ///
+    /// A packetizer should use this only if the parameters can't change, or
+    /// the application describes the stream again when they do. RTP has no
+    /// other way to tell existing receivers of a change.
     Never,
 }
 
@@ -317,10 +329,10 @@ pub enum ParameterSetInsertion {
 /// always be available from the depacketizer after the first frame. On the send side, the caller
 /// supplies them; see [`VideoPacketizer::set_parameters`].
 ///
-/// Video streams' parameters may change mid-stream; if so, the frame which
-/// changed them will have [`VideoFrameEnd::has_new_parameters`] set, and
-/// [`VideoFrameEnd::parameters`] and [`Depacketizer::parameters`] will
-/// return the new value.
+/// Video streams' parameters may change mid-stream, at a random access
+/// point; if so, the frame which changed them will have
+/// [`VideoFrameEnd::has_new_parameters`] set, and [`VideoFrameEnd::parameters`]
+/// and [`Depacketizer::parameters`] will return the new value.
 ///
 /// Currently audio and message streams' parameters never change mid-stream.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -339,10 +351,10 @@ pub enum ParametersRef<'a> {
 /// be available from the depacketizer after the first frame. On the send
 /// side, the caller supplies them; see [`VideoPacketizer::set_parameters`].
 ///
-/// Video streams' parameters may change mid-stream; if so, the frame which
-/// changed them will have [`VideoFrameEnd::has_new_parameters`] set, and
-/// [`VideoFrameEnd::parameters`] and [`VideoDepacketizer::parameters`] will
-/// return the new value.
+/// Video streams' parameters may change mid-stream, at a random access
+/// point; if so, the frame which changed them will have
+/// [`VideoFrameEnd::has_new_parameters`] set, and [`VideoFrameEnd::parameters`]
+/// and [`VideoDepacketizer::parameters`] will return the new value.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct VideoParameters {
     all_pixel_dimensions: AllPixelDimensions,

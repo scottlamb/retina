@@ -435,30 +435,44 @@ impl<'a> Payload<'a> {
 /// # Parameter sets
 ///
 /// For H.264 and H.265, the packetizer manages parameter sets (VPS, SPS, and
-/// PPS NAL units). It inserts them in-band as the
-/// [`ParameterSetInsertion`] option specifies, at each frame's *insertion
-/// point*: before its first codec unit which is neither a parameter set nor
-/// an access unit delimiter, or at its end if there's no such unit.
+/// PPS NAL units). Parameters change only at random access points (frames
+/// marked with [`VideoFrameInfo::with_random_access_point`]), as with
+/// Retina's depacketizers. At each random access point it inserts them
+/// in-band as the [`ParameterSetInsertion`] option specifies, at the frame's
+/// *insertion point*: before its first codec unit which is neither a parameter
+/// set nor an access unit delimiter, or at its end if there's no such unit.
 ///
 /// The parameters come from [`VideoPacketizer::new`] or
 /// [`VideoPacketizer::set_parameters`], or from parameter sets supplied
 /// in-band via [`VideoPacketizer::push_unit`] or
-/// [`VideoPacketizer::push_frame`]. An in-band parameter set isn't delivered
-/// where it was supplied:
+/// [`VideoPacketizer::push_frame`]. In-band parameter sets aren't delivered
+/// where they were supplied, but apply as a decoder would apply them:
 ///
-/// *   Before the insertion point, it's applied there, so it takes effect for
-///     its own frame, and is inserted as the option specifies.
-/// *   After the insertion point (e.g. following an SEI NAL unit), it can't be
-///     moved earlier, so it's delivered where it was supplied if it changes
-///     the parameters, and applied when the frame ends. With
-///     [`ParameterSetInsertion::OnChange`] and
-///     [`ParameterSetInsertion::EachKeyFrame`], the next frame inserts it
-///     again.
+/// *   In a random access point, sets before the insertion point are applied
+///     there, and inserted as the option specifies. Sets after it (e.g.
+///     following an SEI NAL unit) but before the first VCL NAL can't be
+///     moved earlier, so each is delivered where it was supplied if it
+///     changes the parameters (unless the option is
+///     [`ParameterSetInsertion::Never`]), and applied.
+/// *   Sets after a frame's first VCL NAL, or in a frame without one, or in a
+///     dropped frame, apply at the next random access point.
+/// *   A frame which isn't a random access point, and which changes the
+///     parameters with sets before its first VCL NAL (or after an earlier
+///     frame's), is dropped, as is every frame until the next random access
+///     point, which applies the change. This is logged at warning level.
+///     Retina's depacketizers report such frames as
+///     [`crate::codec::LossReason::ParametersChangedMidGop`], so they never
+///     produce them; nor do common encoders.
 ///
-/// Either way, [`VideoPacketizer::parameters`] and
-/// [`VideoPacketizer::payload_format`] reflect it once applied. In-band
-/// parameter sets which can't be parsed (logged once per packetizer) leave the
-/// parameters unchanged and are passed through as-is at the insertion point.
+/// [`VideoPacketizer::parameters`] and [`VideoPacketizer::payload_format`]
+/// reflect in-band sets once applied. In-band parameter sets which can't be
+/// parsed (logged once per packetizer) leave the parameters unchanged and are
+/// passed through as-is at the insertion point.
+///
+/// Without parsing slice headers, the packetizer can't tell which SPS each
+/// picture uses. When a random access point supplies an SPS with a new id,
+/// the packetizer assumes it's the active one; a stream which switches among
+/// SPSs with ids already seen would be described wrongly.
 ///
 /// # Throttling
 ///
@@ -543,13 +557,15 @@ impl VideoPacketizer {
         }
     }
 
-    /// Sets new parameters, taking effect at the next insertion point; see
-    /// "Parameter sets" above.
+    /// Sets new parameters, at once; see "Parameter sets" above.
     ///
-    /// If they differ from the current parameters, they're inserted into the
-    /// stream there (unless the parameter set insertion option is
-    /// [`ParameterSetInsertion::Never`]). If they're the same, this does
-    /// nothing, so it's fine to call before every frame.
+    /// Call this only before a random access point's
+    /// [`VideoPacketizer::start_frame`] (or before the first frame), as
+    /// parameters change only there. They're inserted into the stream at that
+    /// random access point unless the parameter set insertion option is
+    /// [`ParameterSetInsertion::Never`]. If they're the same as the current
+    /// parameters, this does nothing, so it's fine to call before every
+    /// frame, with the parameters a depacketizer reports for it.
     ///
     /// Returns an [`ErrorKind::Invalid`](super::ErrorKind::Invalid) error if
     /// the parameters are for a different codec. The packetizer keeps its

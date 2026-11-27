@@ -38,6 +38,27 @@
     H.265 PPS's), so that in-band sets which differ only in such data aren't
     reported as parameter changes or re-parsed, by depacketizers or
     packetizers. Some cameras vary this data with every frame.
+*   BREAKING: H.264 and H.265 parameters now change only at random access
+    points (or at the first frame with parameters). Depacketizers report a
+    frame which isn't a random access point and follows an in-band parameter
+    change (in practice, a PPS added or replaced mid-GOP) as lost, with the
+    new `LossReason::ParametersChangedMidGop`, as are the frames after it
+    until the next random access point, which presents the change. Each such
+    change is logged at warning level. Repeats of the sets in effect aren't
+    changes. So `has_new_parameters` is true only at random access points, and
+    one `VideoParameters` describes every frame from one random access point
+    to the next. No camera is known to change parameters mid-GOP, and many
+    consumers (`avc1`/`hvc1` MP4 files, MSE, WebCodecs) can't follow such a
+    change. Likewise `VideoPacketizer` applies in-band parameter sets, and
+    changes `parameters()` and `payload_format()`, only at random access
+    points, and drops frames which change them elsewhere until the next one.
+    It no longer re-inserts parameter sets from frames dropped for congestion
+    at the next frame sent; `EachKeyFrame` inserts them at the next random
+    access point.
+*   BREAKING: remove `ParameterSetInsertion::OnChange`. With parameters
+    changing only at random access points, `EachKeyFrame` covers its uses,
+    and also lets receivers which join late or lost a parameter set recover
+    at the next random access point.
     `VideoParameters::parameter_sets` and the extra data hold the sets
     without it.
 *   H.265: fix parsing of SPSs with `sps_3d_extension` or `sps_scc_extension`.

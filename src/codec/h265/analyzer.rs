@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use crate::codec::h26x::NalHeader as _;
 use bytes::Bytes;
-use tracing::{debug, enabled, trace};
+use tracing::{debug, enabled, trace, warn};
 
 use super::{AuData, FrameEndBody, InternalParameters, Nal, ParametersOverride, is_rasl, nal};
 use crate::buf::{BufRange, Mark, MarkBuf};
@@ -67,6 +67,10 @@ pub struct Analyzer<Ctx> {
 
     /// The timestamp of the previous access unit, if any, for logging.
     prev_timestamp: Option<crate::Timestamp>,
+
+    /// True if a mid-GOP parameter change has been logged since the last
+    /// random access point, so it's logged once rather than per lost frame.
+    logged_mid_gop_change: bool,
 }
 
 #[derive(Debug)]
@@ -189,6 +193,14 @@ impl FrameMeta {
         let tid = hdr.nuh_temporal_id_plus1();
         self.min_temporal_id_plus1 = Some(self.min_temporal_id_plus1.map_or(tid, |m| m.min(tid)));
     }
+}
+
+/// Returns true if `new` would change the presented parameters, `old`.
+///
+/// The first parameters aren't a change: frames before them are lost anyway,
+/// as [`LossReason::MissingParameters`].
+fn changes_parameters(old: Option<&InternalParameters>, new: &InternalParameters) -> bool {
+    old.is_some_and(|o| o.generic_parameters != new.generic_parameters)
 }
 
 /// Returns true if a frame is disposable: all its VCL NALs are sub-layer
@@ -515,6 +527,7 @@ impl<Ctx: Clone> Analyzer<Ctx> {
             after_eos: true,
             lost: true,
             prev_timestamp: None,
+            logged_mid_gop_change: false,
         }
     }
 
@@ -731,27 +744,46 @@ impl<Ctx: Clone> Analyzer<Ctx> {
 
         // Commit new parameters before building the frame, so prepended
         // params reflect the latest VPS/SPS/PPS.
+        let is_random_access_point = au.meta.is_random_access_point;
         let new_params = match au.meta.new_params.take() {
             None => None,
-            Some(mut np) => match np.parsed.take() {
-                Some(p) => Some(p),
-                None => match view
-                    .parse_new_params(&np, au.meta.activate)
-                    .map_err(corrupt)?
-                {
+            Some(mut np) => {
+                let parsed = match np.parsed.take() {
                     Some(p) => Some(p),
-                    None => {
-                        // Incomplete, such as a PPS whose SPS hasn't arrived.
-                        // Keep them for a later slice.
-                        let mut keep = np.sets();
-                        if let Some(d) = self.pending.take() {
-                            keep.apply(*d);
-                        }
-                        self.pending = Some(keep);
-                        None
+                    None => view
+                        .parse_new_params(&np, au.meta.activate)
+                        .map_err(corrupt)?,
+                };
+                let mid_gop = !is_random_access_point
+                    && parsed
+                        .as_ref()
+                        .is_some_and(|p| changes_parameters(view.parameters.as_ref(), p));
+                if parsed.is_some() && !mid_gop {
+                    parsed
+                } else {
+                    // Incomplete (such as a PPS whose SPS hasn't arrived), or
+                    // a change that must wait for a random access point. Keep
+                    // them for a later slice.
+                    if mid_gop && !self.logged_mid_gop_change {
+                        self.logged_mid_gop_change = true;
+                        warn!(
+                            timestamp = %au.timestamp,
+                            changes = %np.describe(view.parameters.as_ref().map(|p| &p.in_band)),
+                            "H.265 parameters changed mid-GOP; frames are lost until the next \
+                             random access point",
+                        );
                     }
-                },
-            },
+                    let mut keep = np.sets();
+                    if let Some(d) = self.pending.take() {
+                        keep.apply(*d);
+                    }
+                    self.pending = Some(keep);
+                    if mid_gop {
+                        return Err(LossReason::ParametersChangedMidGop);
+                    }
+                    None
+                }
+            }
         };
         let mut has_new_parameters = false;
         if let Some(p) = new_params {
@@ -763,6 +795,9 @@ impl<Ctx: Clone> Analyzer<Ctx> {
         }
         if self.parameters.is_none() {
             return Err(LossReason::MissingParameters);
+        }
+        if is_random_access_point {
+            self.logged_mid_gop_change = false;
         }
 
         let missing_prefix = au.after_loss && au.meta.first_vcl_starts_picture != Some(true);
@@ -1180,6 +1215,11 @@ impl AuView<'_> {
             .new_params
             .as_ref()
             .and_then(|np| np.parsed.as_ref());
+        if !is_random_access_point
+            && new_params.is_some_and(|p| changes_parameters(self.parameters.as_ref(), p))
+        {
+            return; // `finalize` reports the loss.
+        }
         let mut param_override = None;
         au.started = Some(
             handler.frame_start(&mut VideoFrameStart {
@@ -1643,12 +1683,13 @@ mod tests {
         assert_eq!(e.corrupt, [1, 2]);
         assert_eq!(e.starts, 2, "corrupt access units don't start frames");
 
-        // A corrupt access unit's parameter sets take effect at the next slice.
+        // A corrupt access unit's parameter sets take effect at the next
+        // (random access point's) slice.
         let mut sps_c = sps.clone();
         sps_c[17] = 0x5a; // general_level_idc
         au(4, &[&sps_c, UNKNOWN_PPS], &mut e);
         assert_eq!(e.corrupt, [1, 2, 4]);
-        au(5, &[TRAIL], &mut e);
+        au(5, &[IDR], &mut e);
         assert_eq!(e.ends, [0, 3, 5]);
         let sps_now = a.parameters().unwrap().parameter_sets().nth(1).unwrap();
         assert_eq!(sps_now, &sps_c[..]);
@@ -1704,6 +1745,67 @@ mod tests {
         a.finish_au(&buf, &0, &mut e);
         assert_eq!((e.ends, e.corrupt), (0, 1));
         assert!(a.parameters().is_none());
+    }
+
+    /// Parameters change only at random access points: frames from a mid-GOP
+    /// change to the next random access point are lost, and that random
+    /// access point presents the change. Repeats aren't changes.
+    #[test]
+    fn mid_gop_change_is_loss() {
+        use base64::Engine as _;
+        let b64 = |s| base64::engine::general_purpose::STANDARD.decode(s).unwrap();
+        let vps = b64("QAEMAf//AWAAAAMAkAAAAwAAAwA/LAwAAgAAAwAoAAIAAgACgA==");
+        let sps = b64("QgEBAWAAAAMAkAAAAwAAAwA/oAUCAXFlLkkyS7I=");
+        let pps = b64("RAHA8vAzJA==");
+        let mut sps_c = sps.clone();
+        sps_c[17] = 0x5a; // general_level_idc
+        const IDR: &[u8] = b"\x26\x01\xaeidr";
+        const TRAIL: &[u8] = b"\x02\x01\xd8\x06t";
+
+        #[derive(Default)]
+        struct Events {
+            /// `(ctx, has_new_parameters)` of each frame.
+            ends: Vec<(u32, bool)>,
+            losses: Vec<(u32, LossReason)>,
+        }
+        impl VideoHandler<u32> for Events {
+            fn frame_start(&mut self, _: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                Accumulate::No
+            }
+            fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, u32>) {
+                self.ends.push((*fe.start_ctx(), fe.has_new_parameters()));
+            }
+            fn loss(&mut self, l: &Loss<'_, u32>) {
+                self.losses.push((*l.ctx(), l.reason().clone()));
+            }
+        }
+        let mut a = Analyzer::new();
+        let mut buf = MarkBuf::new(4096);
+        let mut e = Events::default();
+        let mut au = |ctx: u32, nals: &[&[u8]], e: &mut Events| {
+            a.start_au(ts(), ctx);
+            for nal in nals {
+                let pos = append_data(&mut buf, nal);
+                a.push_nal(&buf, pos, nal.len()).unwrap();
+                a.stream(&buf, e);
+            }
+            a.finish_au(&buf, &ctx, e);
+        };
+        au(0, &[&vps, &sps, &pps, IDR], &mut e);
+        au(1, &[&vps, &sps, &pps, TRAIL], &mut e); // repeats.
+        au(2, &[&sps_c, TRAIL], &mut e);
+        au(3, &[TRAIL], &mut e);
+        au(4, &[IDR], &mut e);
+        assert_eq!(e.ends, [(0, true), (1, false), (4, true)]);
+        assert_eq!(
+            e.losses,
+            [
+                (2, LossReason::ParametersChangedMidGop),
+                (3, LossReason::ParametersChangedMidGop),
+            ]
+        );
+        let sps_now = a.parameters().unwrap().parameter_sets().nth(1).unwrap();
+        assert_eq!(sps_now, &sps_c[..]);
     }
 
     /// A parameter set takes effect at the first slice that follows it,

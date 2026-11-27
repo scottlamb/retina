@@ -120,16 +120,22 @@ pub(crate) struct Packetizer<C: Codec> {
     /// The parameter sets within `parameters`, as in [`Codec::parameter_sets`].
     parameter_sets: Vec<Bytes>,
 
-    /// True if parameters have changed since they were last inserted.
-    parameters_changed: bool,
-
     /// True if the current frame has reached neither its insertion point nor
     /// a congestion drop. See "Parameter sets" on
     /// [`crate::codec::VideoPacketizer`].
     insertion_pending: bool,
 
     /// Parameter sets supplied in-band but not yet applied, in order.
+    ///
+    /// Parameters change only at random access points, so these accumulate
+    /// across other frames: see "Parameter sets" on
+    /// [`crate::codec::VideoPacketizer`].
     new_sets: Vec<Vec<u8>>,
+
+    /// Empty buffers from `new_sets` which turned out not to change the
+    /// parameters, for reuse by later in-band sets. Cameras typically repeat
+    /// unchanged sets at every random access point.
+    spare_set_bufs: Vec<Vec<u8>>,
 
     /// In-band parameter sets which couldn't be parsed, to pass through as-is
     /// at the next insertion point.
@@ -138,6 +144,10 @@ pub(crate) struct Packetizer<C: Codec> {
     /// True if the current frame has passed through a changed parameter set
     /// after its insertion point.
     late_sets_delivered: bool,
+
+    /// True if a mid-GOP parameter change has been logged since the last
+    /// random access point, so it's logged once rather than per frame.
+    logged_mid_gop_change: bool,
 
     /// The in-band parameter set currently being supplied, if any: its kind
     /// and its data so far, header included.
@@ -245,11 +255,12 @@ impl<C: Codec> Packetizer<C> {
             parameter_set_insertion: options.parameter_set_insertion,
             parameters: parameters.clone(),
             parameter_sets,
-            parameters_changed: false,
             insertion_pending: false,
             new_sets: Vec::new(),
+            spare_set_bufs: Vec::new(),
             unparsed_sets: Vec::new(),
             late_sets_delivered: false,
+            logged_mid_gop_change: false,
             set_unit: None,
             seen_unparsed_sets: false,
             frame: None,
@@ -294,10 +305,7 @@ impl<C: Codec> Packetizer<C> {
                 parameters.rfc6381_codec()
             )));
         };
-        if parameter_sets != self.parameter_sets {
-            self.parameter_sets = parameter_sets;
-            self.parameters_changed = true;
-        }
+        self.parameter_sets = parameter_sets;
         self.parameters = parameters.clone();
         Ok(())
     }
@@ -323,31 +331,66 @@ impl<C: Codec> Packetizer<C> {
         self.insertion_pending = true;
     }
 
-    /// Inserts parameter sets as due, at the frame's insertion point.
+    /// Handles the frame's insertion point: at a random access point, applies
+    /// the in-band parameter sets supplied so far and inserts parameter sets
+    /// as the option specifies. Elsewhere, drops the frame if those sets
+    /// change the parameters.
     ///
-    /// This applies the in-band parameter sets supplied before it, so they
-    /// take effect for this frame.
-    fn insert_parameter_sets(&mut self, sink: &mut impl PayloadSink) {
+    /// `has_data` is false if the frame has ended with no units other than
+    /// parameter sets and access unit delimiters, so there's nothing to drop.
+    fn insert_parameter_sets(&mut self, has_data: bool, sink: &mut impl PayloadSink) {
         if !std::mem::take(&mut self.insertion_pending) {
             return;
         }
-        self.apply_new_sets(true);
         let frame = self.frame.as_ref().expect("insertion within frame");
-        let insert = match self.parameter_set_insertion {
-            ParameterSetInsertion::EachKeyFrame => {
-                frame.is_random_access_point || self.parameters_changed
+        if !frame.is_random_access_point {
+            if has_data && self.new_sets_change_parameters() {
+                self.drop_for_mid_gop_change();
             }
-            ParameterSetInsertion::OnChange => self.parameters_changed,
-            ParameterSetInsertion::Never => false,
-        };
-        if insert {
-            self.parameters_changed = false;
+            return;
+        }
+        self.apply_new_sets(true);
+        self.logged_mid_gop_change = false;
+        if self.parameter_set_insertion == ParameterSetInsertion::EachKeyFrame {
             for set in self.parameter_sets.clone() {
                 self.push_nal(Position::Complete, &[&set], sink);
             }
         }
         for set in std::mem::take(&mut self.unparsed_sets) {
             self.push_nal(Position::Complete, &[&set], sink);
+        }
+    }
+
+    /// Drops the current frame, and following frames until the next random
+    /// access point, because in-band parameter sets changed the parameters
+    /// mid-GOP.
+    fn drop_for_mid_gop_change(&mut self) {
+        if !self.logged_mid_gop_change {
+            tracing::warn!(
+                "parameters changed in-band at a frame which isn't a random access point; \
+                 dropping frames until the next random access point"
+            );
+            self.logged_mid_gop_change = true;
+        }
+        if self.frame_start_pending {
+            // Nothing of this frame has been delivered, so anything held (such
+            // as an access unit delimiter) is this frame's.
+            self.held.clear();
+            self.held_kind = HeldKind::None;
+        }
+        self.drop_rest_of_frame();
+        self.awaiting_rap = true;
+    }
+
+    /// At a random access point not being dropped, applies the parameter sets
+    /// after its insertion point and before its first VCL NAL (or its end).
+    /// Those passed through needn't be again; others which can't be parsed
+    /// are passed through at the next insertion point.
+    fn apply_rap_late_sets(&mut self) {
+        let frame = self.frame.as_ref().expect("within frame");
+        if frame.is_random_access_point && !self.dropping_frame && !self.new_sets.is_empty() {
+            let delivered = self.late_sets_delivered;
+            self.apply_new_sets(!delivered);
         }
     }
 
@@ -423,14 +466,11 @@ impl<C: Codec> Packetizer<C> {
         C::parameters(&sets)
     }
 
-    /// Applies in-band parameter sets supplied since the last call.
-    ///
-    /// If they can't be parsed, the parameters are unchanged, and (if
-    /// `pass_through`) the sets are passed through at the next insertion
-    /// point, so receivers still get them.
-    fn apply_new_sets(&mut self, pass_through: bool) {
-        let new_sets = std::mem::take(&mut self.new_sets);
-        let changed = new_sets.iter().enumerate().any(|(i, set)| {
+    /// Returns true if the in-band parameter sets not yet applied differ from
+    /// the parameters: any is new, has new content, or can't be parsed.
+    fn new_sets_change_parameters(&self) -> bool {
+        let new_sets = &self.new_sets;
+        new_sets.iter().enumerate().any(|(i, set)| {
             // Compare against what's in effect before this set: the current
             // parameters, updated by the sets before it.
             let Ok((key, _)) = C::set_key(set) else {
@@ -450,10 +490,26 @@ impl<C: Codec> Packetizer<C> {
             !before.is_some_and(|b| {
                 super::set_matches(b, C::tolerates_trailing_data(key.kind), [&set[..]])
             })
-        });
-        if !changed {
+        })
+    }
+
+    /// Applies the in-band parameter sets not yet applied.
+    ///
+    /// If they can't be parsed, the parameters are unchanged, and (if
+    /// `pass_through`) the sets are passed through at the next insertion
+    /// point, so receivers still get them.
+    fn apply_new_sets(&mut self, pass_through: bool) {
+        if !self.new_sets_change_parameters() {
+            // Reversed, so `pop` returns them in the order the sets were
+            // supplied, which they'll likely be again.
+            self.spare_set_bufs
+                .extend(self.new_sets.drain(..).rev().map(|mut set| {
+                    set.clear();
+                    set
+                }));
             return;
         }
+        let new_sets = std::mem::take(&mut self.new_sets);
         match self.merge_sets(&new_sets) {
             Ok(p) => self
                 .set_parameters(&p)
@@ -476,18 +532,32 @@ impl<C: Codec> Packetizer<C> {
 
     /// Ends the in-band parameter set in progress.
     ///
-    /// Before the insertion point, the set is held to apply there. After it,
-    /// the set is passed through as-is if it changes the parameters, as it
-    /// can't be moved before the NALs already delivered; it's applied when
-    /// the frame ends.
+    /// Before the insertion point, the set waits to be applied there. After
+    /// it but before the frame's first VCL NAL, the set is for this frame:
+    ///
+    /// *   At a random access point, it's passed through as-is if it changes
+    ///     the parameters (unless the option is [`ParameterSetInsertion::Never`]),
+    ///     as it can't be moved before the NALs already delivered. It's
+    ///     applied at the first VCL NAL.
+    /// *   Elsewhere, a change drops the frame.
+    ///
+    /// After the first VCL NAL, a set is for the next frame, and waits.
     fn end_set_unit(&mut self, sink: &mut impl PayloadSink) {
         let (_, set) = self.set_unit.take().expect("set unit in progress");
-        let late = !self.insertion_pending && !self.dropping_frame;
-        if late && !self.set_unchanged(&set) {
-            self.push_nal(Position::Complete, &[&set], sink);
-            self.late_sets_delivered |= !self.dropping_frame;
-        }
+        let late = !self.insertion_pending && !self.dropping_frame && self.frame_vcl_hdr.is_none();
+        let changed = late && !self.set_unchanged(&set);
         self.new_sets.push(set);
+        if !changed {
+            return;
+        }
+        let frame = self.frame.as_ref().expect("set unit within frame");
+        if !frame.is_random_access_point {
+            self.drop_for_mid_gop_change();
+        } else if self.parameter_set_insertion != ParameterSetInsertion::Never {
+            let set = self.new_sets.last().expect("just pushed").clone();
+            self.push_nal(Position::Complete, &[&set], sink);
+            self.late_sets_delivered = true;
+        }
     }
 
     /// Returns why a NAL with the given header can't be packetized, if it
@@ -555,14 +625,18 @@ impl<C: Codec> Packetizer<C> {
                     self.end_nal(sink);
                 }
                 self.discarding_unit = false;
-                self.set_unit = Some((kind, data.concat()));
+                let mut set = self.spare_set_bufs.pop().unwrap_or_default();
+                for d in data {
+                    set.extend_from_slice(d);
+                }
+                self.set_unit = Some((kind, set));
                 if position.is_last() {
                     self.end_set_unit(sink);
                 }
                 return;
             }
             if !hdr.is_some_and(|h| C::is_access_unit_delimiter(h) || C::is_filler(h)) {
-                self.insert_parameter_sets(sink);
+                self.insert_parameter_sets(true, sink);
             }
         } else if let Some((_, set)) = &mut self.set_unit {
             for d in data {
@@ -638,6 +712,9 @@ impl<C: Codec> Packetizer<C> {
                 return;
             }
             if C::is_vcl(hdr) {
+                if self.frame_vcl_hdr.is_none() {
+                    self.apply_rap_late_sets();
+                }
                 self.frame_vcl_hdr = Some(hdr);
             }
             self.nal = Some(PacketizerNal {
@@ -918,13 +995,11 @@ impl<C: Codec> Packetizer<C> {
 
         // A frame of nothing but parameter sets (and perhaps an access unit
         // delimiter) still gets its insertion.
-        self.insert_parameter_sets(sink);
-
-        // Apply any parameter sets after the insertion point (or in a dropped
-        // frame). Those passed through needn't be again; others which can't
-        // be parsed are passed through at the next insertion point.
-        let late_sets_delivered = std::mem::take(&mut self.late_sets_delivered);
-        self.apply_new_sets(!late_sets_delivered);
+        self.insert_parameter_sets(false, sink);
+        if self.frame_vcl_hdr.is_none() {
+            self.apply_rap_late_sets();
+        }
+        self.late_sets_delivered = false;
         self.discarding_unit = false;
         self.dropping_frame = false;
         if self.held_kind != HeldKind::None {

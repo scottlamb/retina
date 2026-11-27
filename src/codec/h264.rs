@@ -644,10 +644,11 @@ impl FrameEndBody<'_> {
     fn prepend_params(&self, format: super::FrameFormat) -> Option<Vec<&[u8]>> {
         use super::ParameterSetInsertion;
         let prepend = match format.parameter_set_insertion {
+            // `has_new_parameters` is only at a random access point, or at the
+            // first frame with parameters.
             ParameterSetInsertion::EachKeyFrame => {
                 self.is_random_access_point || self.has_new_parameters
             }
-            ParameterSetInsertion::OnChange => self.has_new_parameters,
             ParameterSetInsertion::Never => false,
         };
         if prepend {
@@ -1804,18 +1805,19 @@ mod tests {
         }
     }
 
-    /// Tests that a parameter change on a non-IDR frame is prepended to that
-    /// frame, as `ParameterSetInsertion` documents.
+    /// A parameter change on a non-IDR frame is reported as loss until the
+    /// next IDR, which presents it (and, per `ParameterSetInsertion`, inserts
+    /// it).
     #[test]
-    fn parameter_change_on_non_idr() {
+    fn parameter_change_on_non_idr_is_loss() {
         use crate::codec::{FrameFormat, ParameterSetInsertion};
         init_logging();
         let new_sps = b"\x67\x4d\x40\x1e\x9a\x64\x05\x01\xef\xf3\x50\x10\x10\x14\x00\x00\x0f\xa0\x00\x01\x38\x80\x10";
         let pps = b"\x68\xee\x3c\x80";
         let slice = b"\x41slice";
+        let idr = b"\x65slice";
         for (insertion, expect_params) in [
             (ParameterSetInsertion::EachKeyFrame, true),
-            (ParameterSetInsertion::OnChange, true),
             (ParameterSetInsertion::Never, false),
         ] {
             let mut buf = MarkBuf::new(65536);
@@ -1842,32 +1844,30 @@ mod tests {
                     .write(&mut buf, nal.iter().copied());
                     d.push_collect(&pkt);
                 }
-                match d.pull() {
-                    Some(Ok(Item::Video(frame))) => frame,
-                    o => panic!("unexpected pull result {o:#?}"),
-                }
+                d.pull()
             };
-            let frame = push_frame(0, &[&new_sps[..], &pps[..], &slice[..]]);
+            let lost = |r: Option<Result<Item, String>>| match r {
+                Some(Err(e)) => assert_eq!(e, "ParametersChangedMidGop"),
+                o => panic!("expected loss, got {o:#?}"),
+            };
+            lost(push_frame(0, &[&new_sps[..], &pps[..], &slice[..]]));
+            lost(push_frame(3, &[&slice[..]]));
+            let frame = match push_frame(4, &[&idr[..]]) {
+                Some(Ok(Item::Video(f))) => f,
+                o => panic!("unexpected pull result {o:#?}"),
+            };
             assert!(frame.has_new_parameters);
-            assert!(!frame.is_random_access_point());
+            assert!(frame.is_random_access_point());
             let mut expected = Vec::new();
             let nals: &[&[u8]] = if expect_params {
-                &[&new_sps[..], &pps[..], &slice[..]]
+                &[&new_sps[..], &pps[..], &idr[..]]
             } else {
-                &[&slice[..]]
+                &[&idr[..]]
             };
             for nal in nals {
                 expected.extend_from_slice(&u32::try_from(nal.len()).unwrap().to_be_bytes());
                 expected.extend_from_slice(nal);
             }
-            assert_eq_hex!(frame.data(), &expected);
-
-            // A following non-IDR frame without a change gets no parameters.
-            let frame = push_frame(3, &[&slice[..]]);
-            assert!(!frame.has_new_parameters);
-            let mut expected = Vec::new();
-            expected.extend_from_slice(&u32::try_from(slice.len()).unwrap().to_be_bytes());
-            expected.extend_from_slice(slice);
             assert_eq_hex!(frame.data(), &expected);
         }
     }
@@ -2167,7 +2167,7 @@ mod tests {
             super::Depacketizer::new(90_000, Some("packetization-mode=1;profile-level-id=640033"))
                 .unwrap();
         d.set_frame_format(crate::codec::FrameFormat {
-            parameter_set_insertion: crate::codec::ParameterSetInsertion::OnChange,
+            parameter_set_insertion: crate::codec::ParameterSetInsertion::EachKeyFrame,
             ..crate::codec::FrameFormat::MP4
         });
         let mut seq = 0;
@@ -4155,7 +4155,7 @@ mod packetizer_tests {
     /// NALs with the F bit set are discarded too, even parameter sets.
     #[test]
     fn f_bit_discarded() {
-        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        let mut p = packetizer(ParameterSetInsertion::Never);
         let mut r = Recorder::new(100);
         let before = p.payload_format();
         p.start_frame(frame(0, false), &mut r);
@@ -4265,32 +4265,34 @@ mod packetizer_tests {
         assert_eq!(r.take(), [rec(true, true, b"\x41d")]);
     }
 
-    /// Congestion at a frame's start drops it entirely, and parameter sets
-    /// are still inserted at the next frame sent.
+    /// Congestion at a frame's start drops it entirely. In-band parameter
+    /// sets in a dropped random access point take effect at the next one
+    /// sent.
     #[test]
     fn throttle_frame_start() {
-        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        const PPS_C: &[u8] = b"\x68\xee\x3c\x81";
+        let mut p = packetizer(ParameterSetInsertion::EachKeyFrame);
         let mut r = Recorder::default();
-        p.set_parameters(
-            &VideoParameters::from_h264_parameter_sets([SPS, &b"\x68\xee\x3c\x81"[..]]).unwrap(),
-        )
-        .unwrap();
+        let before = p.payload_format();
         r.congested = true;
         p.start_frame(frame(0, true), &mut r);
+        p.push_unit(Position::Complete, &[PPS_C], &mut r);
         p.push_unit(Position::Complete, &[b"\x65a"], &mut r);
         p.end_frame(&mut r);
         p.start_frame(disposable(frame(1, false)), &mut r);
         p.push_unit(Position::Complete, &[b"\x01b"], &mut r);
         p.end_frame(&mut r);
         assert_eq!(r.take(), []);
+        assert_eq!(p.payload_format(), before);
         r.congested = false;
         p.start_frame(frame(2, true), &mut r);
         p.push_unit(Position::Complete, &[b"\x65c"], &mut r);
         p.end_frame(&mut r);
-        let r = r.take();
-        assert_eq!(r.len(), 1);
-        assert!(r[0].0 && r[0].1);
-        assert_eq!(r[0].2.0[0] & 0x1f, 24, "STAP-A with parameter sets");
+        assert_eq!(
+            r.take(),
+            [rec(true, true, &stap_a_of(0x78, &[SPS, PPS_C, b"\x65c"]))]
+        );
+        assert_ne!(p.payload_format(), before);
     }
 
     /// A discontinuity abandons the frame, dropping held data, then drops
@@ -4394,7 +4396,7 @@ mod packetizer_tests {
     /// `push_frame` splits Annex B data and takes over in-band parameter sets.
     #[test]
     fn push_frame_annex_b() {
-        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        let mut p = packetizer(ParameterSetInsertion::EachKeyFrame);
         let mut r = Recorder::default();
         let mut data = Vec::new();
         for nal in [SPS_B, PPS_B, b"\x65idr"] {
@@ -4422,7 +4424,7 @@ mod packetizer_tests {
                 .contains("profile-level-id=64001E")
         );
 
-        // Repeated parameter sets aren't a change, so they aren't inserted.
+        // Repeated parameter sets are inserted once, not duplicated.
         p.push_frame(
             frame(1, true),
             crate::codec::h26x::Framing::AnnexB,
@@ -4430,7 +4432,7 @@ mod packetizer_tests {
             &mut r,
         )
         .unwrap();
-        assert_eq!(r.take(), [rec(true, true, b"\x65idr")]);
+        assert_eq!(r.take(), [rec(true, true, &expected)]);
 
         assert!(
             p.push_frame(
@@ -4455,7 +4457,7 @@ mod packetizer_tests {
         const SPS1: &[u8] =
             b"\x67\x4d\x00\x2a\x45\x6a\x07\x80\x22\x7e\x58\x40\x00\x00\x03\x00\x40\x00\x00\x0c\xa1";
         const PPS2: &[u8] = b"\x68\x6a\xe3\xc8"; // PPS 2, referring to SPS 1.
-        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        let mut p = packetizer(ParameterSetInsertion::EachKeyFrame);
         let mut r = Recorder::default();
         let mut push = |p: &mut Packetizer, ts, nals: &[&[u8]]| {
             p.start_frame(frame(ts, true), &mut r);
@@ -4481,7 +4483,7 @@ mod packetizer_tests {
     #[test]
     fn push_unit_in_band_parameter_sets() {
         let au: [&[u8]; 5] = [b"\x09\xf0", SPS_B, PPS_B, b"\x06sei", b"\x65idr"];
-        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        let mut p = packetizer(ParameterSetInsertion::EachKeyFrame);
         let mut r = Recorder::default();
         p.start_frame(frame(0, true), &mut r);
         for nal in au {
@@ -4503,7 +4505,7 @@ mod packetizer_tests {
         );
 
         // The same through `push_frame`.
-        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        let mut p = packetizer(ParameterSetInsertion::EachKeyFrame);
         let mut data = Vec::new();
         for nal in au {
             data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
@@ -4518,20 +4520,13 @@ mod packetizer_tests {
         .unwrap();
         assert_eq!(r.take(), streamed);
 
-        // Repeated parameter sets aren't a change, so they aren't inserted.
+        // Repeated parameter sets are inserted once, not duplicated.
         p.start_frame(frame(1, true), &mut r);
         for nal in au {
             p.push_unit(Position::Complete, &[nal], &mut r);
         }
         p.end_frame(&mut r);
-        assert_eq!(
-            r.take(),
-            [rec(
-                true,
-                true,
-                &stap_a_of(0x78, &[b"\x09\xf0", b"\x06sei", b"\x65idr"])
-            )]
-        );
+        assert_eq!(r.take(), streamed);
     }
 
     /// With `EachKeyFrame`, in-band copies of the current parameter sets
@@ -4551,12 +4546,12 @@ mod packetizer_tests {
         );
     }
 
-    /// A parameter set after the insertion point is delivered where it was
-    /// supplied if it's a change, applied at the frame's end, and (with
-    /// `OnChange`) inserted again with the next frame.
+    /// At a random access point, a parameter set after the insertion point
+    /// but before the first VCL NAL is delivered where it was supplied if
+    /// it's a change, and applied.
     #[test]
     fn late_parameter_set() {
-        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        let mut p = packetizer(ParameterSetInsertion::EachKeyFrame);
         let mut r = Recorder::default();
         let before = p.payload_format();
         p.start_frame(frame(0, true), &mut r);
@@ -4569,18 +4564,16 @@ mod packetizer_tests {
             [rec(
                 true,
                 true,
-                &stap_a_of(0x78, &[b"\x06sei", PPS_B, b"\x65idr"])
+                &stap_a_of(0x78, &[SPS, PPS, b"\x06sei", PPS_B, b"\x65idr"])
             )]
         );
         assert_ne!(p.payload_format(), before);
 
+        // Not inserted again until the next random access point.
         p.start_frame(frame(1, false), &mut r);
         p.push_unit(Position::Complete, &[b"\x41p"], &mut r);
         p.end_frame(&mut r);
-        assert_eq!(
-            r.take(),
-            [rec(true, true, &stap_a_of(0x78, &[SPS, PPS_B, b"\x41p"]))]
-        );
+        assert_eq!(r.take(), [rec(true, true, b"\x41p")]);
 
         // A repeat of the now-current set after the insertion point isn't
         // delivered.
@@ -4595,10 +4588,79 @@ mod packetizer_tests {
         );
     }
 
+    /// A frame which isn't a random access point and changes the parameters
+    /// in-band, before or after its insertion point, is dropped, as are the
+    /// frames after it until the next random access point, which applies the
+    /// change. The parameters don't change until then.
+    #[test]
+    fn mid_gop_parameter_change() {
+        for (late, insertion) in [
+            (false, ParameterSetInsertion::EachKeyFrame),
+            (true, ParameterSetInsertion::EachKeyFrame),
+            (false, ParameterSetInsertion::Never),
+        ] {
+            let mut p = packetizer(insertion);
+            let mut r = Recorder::default();
+            let before = p.payload_format();
+            p.start_frame(frame(0, false), &mut r);
+            let nals: [&[u8]; 3] = if late {
+                [b"\x06sei", PPS_B, b"\x41p"]
+            } else {
+                [PPS_B, b"\x06sei", b"\x41p"]
+            };
+            for nal in nals {
+                p.push_unit(Position::Complete, &[nal], &mut r);
+            }
+            p.end_frame(&mut r);
+            p.start_frame(frame(1, false), &mut r);
+            p.push_unit(Position::Complete, &[b"\x41q"], &mut r);
+            p.end_frame(&mut r);
+            assert_eq!(r.take(), [], "late={late}");
+            assert_eq!(p.payload_format(), before);
+
+            p.start_frame(frame(2, true), &mut r);
+            p.push_unit(Position::Complete, &[b"\x65r"], &mut r);
+            p.end_frame(&mut r);
+            let expected = match insertion {
+                ParameterSetInsertion::Never => b"\x65r".to_vec(),
+                _ => stap_a_of(0x78, &[SPS, PPS_B, b"\x65r"]),
+            };
+            assert_eq!(r.take(), [rec(true, true, &expected)]);
+            assert_ne!(p.payload_format(), before);
+        }
+    }
+
+    /// Parameter sets after a frame's first VCL NAL, or in a frame of their
+    /// own, are for the next frame: no loss if that's a random access point.
+    #[test]
+    fn parameter_sets_before_random_access_point() {
+        let mut p = packetizer(ParameterSetInsertion::EachKeyFrame);
+        let mut r = Recorder::default();
+        let before = p.payload_format();
+        p.start_frame(frame(0, false), &mut r);
+        for nal in [b"\x41p", PPS_B] {
+            p.push_unit(Position::Complete, &[nal], &mut r);
+        }
+        p.end_frame(&mut r);
+        assert_eq!(r.take(), [rec(true, true, b"\x41p")]);
+        assert_eq!(p.payload_format(), before);
+        p.start_frame(frame(1, false), &mut r);
+        p.push_unit(Position::Complete, &[SPS_B], &mut r);
+        p.end_frame(&mut r);
+        assert_eq!(r.take(), []);
+        p.start_frame(frame(2, true), &mut r);
+        p.push_unit(Position::Complete, &[b"\x65r"], &mut r);
+        p.end_frame(&mut r);
+        assert_eq!(
+            r.take(),
+            [rec(true, true, &stap_a_of(0x78, &[SPS_B, PPS_B, b"\x65r"]))]
+        );
+    }
+
     /// Filler data supplied by the caller, whole or in chunks, isn't sent.
     #[test]
     fn filler_dropped() {
-        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        let mut p = packetizer(ParameterSetInsertion::Never);
         let mut r = Recorder::default();
         p.start_frame(frame(0, false), &mut r);
         p.push_unit(Position::Complete, &[b"\x41p"], &mut r);
@@ -4614,7 +4676,7 @@ mod packetizer_tests {
     #[test]
     fn in_band_sps_trailing_data() {
         let sps_with_trailing = [SPS, b"\x01\x02"].concat();
-        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        let mut p = packetizer(ParameterSetInsertion::EachKeyFrame);
         let mut r = Recorder::default();
         let before = p.payload_format();
         p.start_frame(frame(0, false), &mut r);
@@ -4638,7 +4700,7 @@ mod packetizer_tests {
     /// the insertion point, leaving the parameters unchanged.
     #[test]
     fn unparsed_parameter_set() {
-        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        let mut p = packetizer(ParameterSetInsertion::Never);
         let mut r = Recorder::default();
         let before = p.payload_format();
         p.start_frame(frame(0, true), &mut r);
@@ -4662,27 +4724,23 @@ mod packetizer_tests {
         assert_eq!(r.take(), [rec(true, true, b"\x41p")]);
     }
 
-    /// In-band parameter sets in a frame dropped for congestion still take
-    /// effect, and are inserted with the next frame sent.
+    /// In-band parameter sets in a random access point dropped for
+    /// congestion take effect at the next one sent, which inserts them.
     #[test]
     fn parameter_sets_in_dropped_frame() {
-        let mut p = packetizer(ParameterSetInsertion::OnChange);
+        let mut p = packetizer(ParameterSetInsertion::EachKeyFrame);
         let mut r = Recorder {
             congested: true,
             ..Default::default()
         };
+        let before = p.payload_format();
         p.start_frame(frame(0, true), &mut r);
         for nal in [SPS_B, PPS_B, b"\x65idr"] {
             p.push_unit(Position::Complete, &[nal], &mut r);
         }
         p.end_frame(&mut r);
         assert_eq!(r.take(), []);
-        assert!(
-            p.payload_format()
-                .fmtp()
-                .unwrap()
-                .contains("profile-level-id=64001E")
-        );
+        assert_eq!(p.payload_format(), before);
 
         r.congested = false;
         p.start_frame(frame(1, true), &mut r);
@@ -4695,6 +4753,12 @@ mod packetizer_tests {
                 true,
                 &stap_a_of(0x78, &[SPS_B, PPS_B, b"\x65idr"])
             )]
+        );
+        assert!(
+            p.payload_format()
+                .fmtp()
+                .unwrap()
+                .contains("profile-level-id=64001E")
         );
     }
 }

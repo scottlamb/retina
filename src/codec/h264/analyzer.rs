@@ -9,7 +9,7 @@ use crate::codec::h26x::NalHeader as _;
 use bytes::Bytes;
 use h264_reader::nal::sei::recovery_point::RecoveryPoint;
 use h264_reader::nal::{NalHeader, UnitType};
-use tracing::{debug, enabled, trace};
+use tracing::{debug, enabled, trace, warn};
 
 use super::{
     AuData, FrameEndBody, InternalParameters, Nal, ParametersOverride, is_non_idr_slice, is_vcl,
@@ -69,6 +69,10 @@ pub struct Analyzer<Ctx> {
 
     /// The timestamp of the previous access unit, if any, for logging.
     prev_timestamp: Option<crate::Timestamp>,
+
+    /// True if a mid-GOP parameter change has been logged since the last
+    /// random access point, so it's logged once rather than per lost frame.
+    logged_mid_gop_change: bool,
 }
 
 #[derive(Debug)]
@@ -567,6 +571,7 @@ impl<Ctx: Clone> Analyzer<Ctx> {
             decodability: DecodabilityState::default(),
             lost: true,
             prev_timestamp: None,
+            logged_mid_gop_change: false,
         }
     }
 
@@ -769,27 +774,46 @@ impl<Ctx: Clone> Analyzer<Ctx> {
         // params reflect the latest SPS/PPS.
         // The access unit is complete, so `NeedMoreData` is impossible.
         let _ = view.activate(au, buf);
+        let is_random_access_point = au.meta.is_random_access_point();
         let new_params = match au.meta.new_params.take() {
             None => None,
-            Some(mut np) => match np.parsed.take() {
-                Some(p) => Some(p),
-                None => match view
-                    .parse_new_params(&np, au.meta.activate)
-                    .map_err(corrupt)?
-                {
+            Some(mut np) => {
+                let parsed = match np.parsed.take() {
                     Some(p) => Some(p),
-                    None => {
-                        // Incomplete, such as a PPS whose SPS hasn't arrived.
-                        // Keep them for a later slice.
-                        let mut keep = np.sets();
-                        if let Some(d) = self.pending.take() {
-                            keep.apply(*d);
-                        }
-                        self.pending = Some(keep);
-                        None
+                    None => view
+                        .parse_new_params(&np, au.meta.activate)
+                        .map_err(corrupt)?,
+                };
+                let mid_gop = !is_random_access_point
+                    && parsed
+                        .as_ref()
+                        .is_some_and(|p| changes_parameters(view.parameters.as_ref(), p));
+                if parsed.is_some() && !mid_gop {
+                    parsed
+                } else {
+                    // Incomplete (such as a PPS whose SPS hasn't arrived), or
+                    // a change that must wait for a random access point. Keep
+                    // them for a later slice.
+                    if mid_gop && !self.logged_mid_gop_change {
+                        self.logged_mid_gop_change = true;
+                        warn!(
+                            timestamp = %au.timestamp,
+                            changes = %np.describe(view.parameters.as_ref().map(|p| &p.in_band)),
+                            "H.264 parameters changed mid-GOP; frames are lost until the next \
+                             random access point",
+                        );
                     }
-                },
-            },
+                    let mut keep = np.sets();
+                    if let Some(d) = self.pending.take() {
+                        keep.apply(*d);
+                    }
+                    self.pending = Some(keep);
+                    if mid_gop {
+                        return Err(LossReason::ParametersChangedMidGop);
+                    }
+                    None
+                }
+            }
         };
         let mut has_new_parameters = false;
         if let Some(p) = new_params {
@@ -801,6 +825,9 @@ impl<Ctx: Clone> Analyzer<Ctx> {
         }
         if view.parameters.is_none() {
             return Err(LossReason::MissingParameters);
+        }
+        if is_random_access_point {
+            self.logged_mid_gop_change = false;
         }
 
         if au.meta.leading.is_none() {
@@ -1290,6 +1317,11 @@ impl AuView<'_> {
             .new_params
             .as_ref()
             .and_then(|np| np.parsed.as_ref());
+        if !is_random_access_point
+            && new_params.is_some_and(|p| changes_parameters(self.parameters.as_ref(), p))
+        {
+            return; // `finalize` reports the loss.
+        }
         let Ok(leading) = self.leading(
             au,
             buf,
@@ -1357,6 +1389,14 @@ fn log_access_unit<Ctx>(nals: &[Nal], au: &AuState<Ctx>) {
         }
         trace!(timestamp = %au.timestamp, "access unit; NALs are:{nals_str}");
     }
+}
+
+/// Returns true if `new` would change the presented parameters, `old`.
+///
+/// The first parameters aren't a change: frames before them are lost anyway,
+/// as [`LossReason::MissingParameters`].
+fn changes_parameters(old: Option<&InternalParameters>, new: &InternalParameters) -> bool {
+    old.is_some_and(|o| o.generic_parameters != new.generic_parameters)
 }
 
 /// Returns true if `AuView::scan_meta` will read the body of a NAL with the
@@ -1477,8 +1517,8 @@ mod tests {
     use crate::buf::MarkBuf;
     use crate::codec::h26x::NalAnalyzer as _;
     use crate::codec::{
-        Accumulate, FrameFormat, Loss, ParameterSetInsertion, VideoFrameEnd, VideoFrameStart,
-        VideoHandler, VideoParameters,
+        Accumulate, FrameFormat, Loss, LossReason, ParameterSetInsertion, VideoFrameEnd,
+        VideoFrameStart, VideoHandler, VideoParameters,
     };
 
     /// An event delivered to [`Events`].
@@ -1729,6 +1769,7 @@ mod tests {
         fix: Option<VideoParameters>,
         start: Option<(bool, Vec<u8>)>,
         frames: Vec<[(bool, Vec<u8>); 2]>,
+        losses: Vec<crate::codec::LossReason>,
     }
 
     fn sps_of(p: Option<&VideoParameters>) -> Vec<u8> {
@@ -1756,7 +1797,9 @@ mod tests {
                 .push([start, (fe.has_new_parameters(), sps_of(fe.parameters()))]);
         }
 
-        fn loss(&mut self, _: &Loss<'_, u32>) {}
+        fn loss(&mut self, l: &Loss<'_, u32>) {
+            self.losses.push(l.reason().clone());
+        }
     }
 
     /// Supplies an access unit of `nals`, streaming after each.
@@ -1795,7 +1838,7 @@ mod tests {
         param_au(&mut a, &mut buf, &mut r, &[P, SPS_C, P]);
         assert_eq!(r.frames.pop().unwrap(), same(SPS_A));
         assert_eq!(sps_of(a.parameters()), SPS_A);
-        param_au(&mut a, &mut buf, &mut r, &[SPS_C, P]);
+        param_au(&mut a, &mut buf, &mut r, &[SPS_C, IDR]);
         assert_eq!(r.frames.pop().unwrap(), new(SPS_C));
 
         // Deferred parameter sets survive a discontinuity.
@@ -1816,6 +1859,61 @@ mod tests {
         assert!(r.frames.is_empty());
         param_au(&mut a, &mut buf, &mut r, &[IDR]);
         assert_eq!(r.frames.pop().unwrap(), new(SPS_C));
+        assert!(r.losses.iter().all(|l| *l == LossReason::Discontinuity));
+    }
+
+    /// Parameters change only at random access points. Frames from a mid-GOP
+    /// change to the next random access point are lost; sets that arrive
+    /// early, or repeat those in effect, cost nothing.
+    #[test]
+    fn mid_gop_change_is_loss() {
+        let mut buf = MarkBuf::new(256);
+        let mut a = Analyzer::new();
+        let mut r = ParamRecorder::default();
+        let new = |sps: &[u8]| [(true, sps.to_vec()), (true, sps.to_vec())];
+        let same = |sps: &[u8]| [(false, sps.to_vec()), (false, sps.to_vec())];
+        a.push_parameter_set(SPS_A).unwrap();
+        a.push_parameter_set(PPS_A).unwrap();
+        param_au(&mut a, &mut buf, &mut r, &[IDR]);
+        assert_eq!(r.frames.pop().unwrap(), new(SPS_A));
+
+        // Repeats aren't changes.
+        param_au(&mut a, &mut buf, &mut r, &[SPS_A, PPS_A, P]);
+        assert_eq!(r.frames.pop().unwrap(), same(SPS_A));
+
+        // A change before a non-RAP's first slice: lost until the next RAP,
+        // which presents it.
+        param_au(&mut a, &mut buf, &mut r, &[SPS_C, P]);
+        param_au(&mut a, &mut buf, &mut r, &[P]);
+        assert!(r.frames.is_empty());
+        assert_eq!(
+            r.losses,
+            [
+                LossReason::ParametersChangedMidGop,
+                LossReason::ParametersChangedMidGop
+            ]
+        );
+        assert_eq!(sps_of(a.parameters()), SPS_A);
+        param_au(&mut a, &mut buf, &mut r, &[IDR]);
+        assert_eq!(r.frames.pop().unwrap(), new(SPS_C));
+
+        // Sets after the last frame's first slice, or in their own access
+        // unit, apply at the RAP that follows without loss.
+        r.losses.clear();
+        param_au(&mut a, &mut buf, &mut r, &[P, SPS_A]);
+        assert_eq!(r.frames.pop().unwrap(), same(SPS_C));
+        param_au(&mut a, &mut buf, &mut r, &[IDR]);
+        assert_eq!(r.frames.pop().unwrap(), new(SPS_A));
+        param_au(&mut a, &mut buf, &mut r, &[SPS_C, PPS_A]);
+        param_au(&mut a, &mut buf, &mut r, &[IDR]);
+        assert_eq!(r.frames.pop().unwrap(), new(SPS_C));
+        assert!(r.losses.is_empty());
+
+        // A change undone before the next frame never takes effect.
+        param_au(&mut a, &mut buf, &mut r, &[P, SPS_A]);
+        param_au(&mut a, &mut buf, &mut r, &[SPS_C, P]);
+        assert_eq!(r.frames, [same(SPS_C), same(SPS_C)]);
+        assert!(r.losses.is_empty());
     }
 
     /// An override set when a frame starts covers the whole frame, even if a
@@ -1832,7 +1930,7 @@ mod tests {
         a.push_parameter_set(PPS_A).unwrap();
         param_au(&mut a, &mut buf, &mut r, &[IDR]); // overridden.
         param_au(&mut a, &mut buf, &mut r, &[P, SPS_C, P]); // change deferred.
-        param_au(&mut a, &mut buf, &mut r, &[P]); // overridden again.
+        param_au(&mut a, &mut buf, &mut r, &[IDR]); // overridden again.
         param_au(&mut a, &mut buf, &mut r, &[SPS_C, P]); // repeat of overridden set.
         let fixed = |new| [(new, SPS.to_vec()), (new, SPS.to_vec())];
         assert_eq!(

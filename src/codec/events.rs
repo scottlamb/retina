@@ -572,6 +572,14 @@ impl<Ctx> VideoFrameEnd<'_, Ctx> {
     }
 
     /// Returns true if this frame set new video parameters.
+    ///
+    /// For H.264 and H.265, parameters change only at random access points
+    /// (frames with [`VideoFrameEnd::is_random_access_point`]), or at the
+    /// first frame with parameters, or when overridden via
+    /// [`VideoFrameStart::set_parameters`]. A stream which changes them
+    /// elsewhere loses frames until its next random access point; see
+    /// [`super::LossReason::ParametersChangedMidGop`]. So the parameters at a
+    /// random access point describe every frame until the next one.
     #[inline]
     pub fn has_new_parameters(&self) -> bool {
         self.has_new_parameters
@@ -694,6 +702,20 @@ pub enum LossReason {
     /// This is typical of a stream joined mid-GOP whose SDP lacks the
     /// parameters, until its first random access point.
     MissingParameters,
+
+    /// An H.264 or H.265 frame which isn't a random access point followed an
+    /// in-band parameter set (in a valid stream, a PPS) that changes the
+    /// stream's parameters.
+    ///
+    /// Parameters ([`super::VideoParameters`]) change only at random access
+    /// points. So the depacketizer reports each frame from the change to the
+    /// next random access point as lost, and that random access point
+    /// presents the change. A repeat of a set already in effect isn't a
+    /// change.
+    ///
+    /// No camera is known to do this. The depacketizer also logs each change
+    /// at warning level.
+    ParametersChangedMidGop,
 }
 
 /// Details of corrupt data, as reported by [`LossReason::Corrupt`].
