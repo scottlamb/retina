@@ -691,7 +691,7 @@ impl super::events::ParametersOverrideSlot for Option<ParametersOverride> {
     }
 
     fn set(&mut self, parameters: &VideoParameters) -> Result<(), super::Error> {
-        if parameters.sets_for(super::VideoCodec::H265).is_none() {
+        if !parameters.is_for(super::VideoCodec::H265) {
             return Err(super::Error::invalid(
                 "parameters aren't for an H.265 stream",
             ));
@@ -933,16 +933,15 @@ impl InternalParameters {
         sets.extend(out.ppss);
         let set_refs: Vec<&[u8]> = sets.iter().map(|s| &s[..]).collect();
         Ok(InternalParameters {
-            generic_parameters: super::VideoParameters {
+            generic_parameters: super::VideoParameters::new(
+                super::VideoCodec::H265,
                 rfc6381_codec,
                 all_pixel_dimensions,
                 pixel_aspect_ratio,
                 frame_rate,
-                annex_b_parameter_sets: super::h26x::annex_b_parameter_sets(&set_refs),
-                decoder_config_record: out.record,
-                codec: super::VideoCodec::H265,
-                parameter_sets: sets.into_boxed_slice(),
-            },
+                &out.record,
+                &set_refs,
+            ),
             in_band,
             active_sps,
             seen_extra_trailing_data,
@@ -1008,21 +1007,20 @@ impl super::h26x::packetizer::Codec for PacketizeCodec {
         matches!(kind, SetKind::Sps | SetKind::Pps)
     }
 
-    fn parameter_sets(parameters: &VideoParameters) -> Option<Vec<Bytes>> {
-        parameters
-            .sets_for(super::VideoCodec::H265)
-            .map(<[Bytes]>::to_vec)
+    fn accepts(parameters: &VideoParameters) -> bool {
+        parameters.is_for(super::VideoCodec::H265)
     }
 
     fn parameters(sets: &[&[u8]]) -> Result<VideoParameters, super::Error> {
         parameters_from_sets(sets)
     }
 
-    fn payload_format(_parameters: &VideoParameters, sets: &[Bytes]) -> super::PayloadFormat {
+    fn payload_format(parameters: &VideoParameters) -> super::PayloadFormat {
         // RFC 7798 section 7.1: each `sprop-*` is a comma-separated list.
         let e = &base64::engine::general_purpose::STANDARD;
         let of = |t: nal::UnitType| {
-            sets.iter()
+            parameters
+                .parameter_sets()
                 .filter(|s| unit_type([s[0], s[1]]) == t)
                 .map(|s| e.encode(s))
                 .collect::<Vec<_>>()

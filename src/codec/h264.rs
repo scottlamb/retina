@@ -753,7 +753,7 @@ impl super::events::ParametersOverrideSlot for Option<ParametersOverride> {
     }
 
     fn set(&mut self, parameters: &VideoParameters) -> Result<(), super::Error> {
-        if parameters.sets_for(super::VideoCodec::H264).is_none() {
+        if !parameters.is_for(super::VideoCodec::H264) {
             return Err(super::Error::invalid(
                 "parameters aren't for an H.264 stream",
             ));
@@ -1050,16 +1050,15 @@ impl InternalParameters {
         let set_refs: Vec<&[u8]> = sets.iter().map(|s| &s[..]).collect();
         let slice_ctx = Self::slice_ctx(&in_band, parsed_spss);
         Ok(InternalParameters {
-            generic_parameters: VideoParameters {
+            generic_parameters: VideoParameters::new(
+                super::VideoCodec::H264,
                 rfc6381_codec,
                 all_pixel_dimensions,
                 pixel_aspect_ratio,
                 frame_rate,
-                annex_b_parameter_sets: super::h26x::annex_b_parameter_sets(&set_refs),
-                decoder_config_record,
-                codec: super::VideoCodec::H264,
-                parameter_sets: sets,
-            },
+                &decoder_config_record,
+                &set_refs,
+            ),
             in_band,
             active_sps,
             seen_extra_trailing_data,
@@ -1260,24 +1259,22 @@ impl super::h26x::packetizer::Codec for PacketizeCodec {
         kind == SetKind::Sps
     }
 
-    fn parameter_sets(parameters: &VideoParameters) -> Option<Vec<Bytes>> {
-        parameters
-            .sets_for(super::VideoCodec::H264)
-            .map(<[Bytes]>::to_vec)
+    fn accepts(parameters: &VideoParameters) -> bool {
+        parameters.is_for(super::VideoCodec::H264)
     }
 
     fn parameters(sets: &[&[u8]]) -> Result<VideoParameters, super::Error> {
         parameters_from_sets(sets)
     }
 
-    fn payload_format(parameters: &VideoParameters, sets: &[Bytes]) -> super::PayloadFormat {
+    fn payload_format(parameters: &VideoParameters) -> super::PayloadFormat {
         let e = &base64::engine::general_purpose::STANDARD;
         let profile_level_id = parameters
             .rfc6381_codec()
             .strip_prefix("avc1.")
             .expect("H.264 codec string starts with avc1.");
-        let sprop = sets
-            .iter()
+        let sprop = parameters
+            .parameter_sets()
             .map(|s| e.encode(s))
             .collect::<Vec<_>>()
             .join(",");
@@ -1893,7 +1890,7 @@ mod tests {
              sprop-parameter-sets=Z00AHpWoLQ9puAgICBAAAAAB,aO48gAAAAAE=",
         )
         .unwrap();
-        assert_eq!(p.generic_parameters.rfc6381_codec, "avc1.4D001E");
+        assert_eq!(p.generic_parameters.rfc6381_codec(), "avc1.4D001E");
     }
 
     #[test]
@@ -4384,6 +4381,27 @@ mod packetizer_tests {
     fn parameter_sets() {
         let p = VideoParameters::from_h264_parameter_sets([SPS, PPS]).unwrap();
         assert_eq!(p.parameter_sets().collect::<Vec<_>>(), [SPS, PPS]);
+    }
+
+    /// `VideoParameters` is a pointer-sized handle. Clones share contents;
+    /// separately built parameters with the same sets are still equal, with
+    /// equal hashes.
+    #[test]
+    fn parameters_handle() {
+        use std::hash::BuildHasher as _;
+        assert_eq!(size_of::<VideoParameters>(), size_of::<usize>());
+        let a = VideoParameters::from_h264_parameter_sets([SPS, PPS]).unwrap();
+        let b = VideoParameters::from_h264_parameter_sets([PPS, SPS]).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a.0, &b.0));
+        assert_eq!(a, b);
+        let h = std::hash::RandomState::new();
+        assert_eq!(h.hash_one(&a), h.hash_one(&b));
+        let c = a.clone();
+        assert!(std::sync::Arc::ptr_eq(&a.0, &c.0));
+        assert_ne!(
+            a,
+            VideoParameters::from_h264_parameter_sets([SPS_B, PPS_B]).unwrap()
+        );
     }
 
     /// The payload format is available from the parameters alone.

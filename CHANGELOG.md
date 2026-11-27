@@ -55,6 +55,9 @@
     It no longer re-inserts parameter sets from frames dropped for congestion
     at the next frame sent; `EachKeyFrame` inserts them at the next random
     access point.
+*   `VideoParameters` is now a reference-counted handle: cloning it is an
+    atomic increment rather than several allocations, and comparing clones
+    doesn't compare their contents.
 *   BREAKING: remove `ParameterSetInsertion::OnChange`. With parameters
     changing only at random access points, `EachKeyFrame` covers its uses,
     and also lets receivers which join late or lost a parameter set recover

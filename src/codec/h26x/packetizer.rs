@@ -34,17 +34,15 @@ pub(crate) trait Codec {
     /// are equivalent; see [`super::set_matches`].
     fn tolerates_trailing_data(kind: SetKind) -> bool;
 
-    /// Returns the parameter sets within `parameters`, in insertion order, or
-    /// `None` if they're for a different codec.
-    fn parameter_sets(parameters: &VideoParameters) -> Option<Vec<Bytes>>;
+    /// Returns true if `parameters` are for this codec.
+    fn accepts(parameters: &VideoParameters) -> bool;
 
     /// Returns parameters for the given parameter sets, in insertion order:
     /// (for H.265) a VPS, an SPS, and the PPSs referring to it.
     fn parameters(sets: &[&[u8]]) -> Result<VideoParameters, crate::codec::Error>;
 
-    /// Returns a description of the stream, with parameter sets as in
-    /// [`Codec::parameter_sets`].
-    fn payload_format(parameters: &VideoParameters, sets: &[Bytes]) -> PayloadFormat;
+    /// Returns a description of the stream.
+    fn payload_format(parameters: &VideoParameters) -> PayloadFormat;
 
     /// Returns the kind of parameter set a NAL with the given header is, if
     /// it's one Retina tracks.
@@ -116,9 +114,6 @@ pub(crate) struct Packetizer<C: Codec> {
     parameter_set_insertion: ParameterSetInsertion,
 
     parameters: VideoParameters,
-
-    /// The parameter sets within `parameters`, as in [`Codec::parameter_sets`].
-    parameter_sets: Vec<Bytes>,
 
     /// True if the current frame has reached neither its insertion point nor
     /// a congestion drop. See "Parameter sets" on
@@ -242,19 +237,18 @@ impl<C: Codec> Packetizer<C> {
         parameters: &VideoParameters,
         options: VideoPacketizerOptions,
     ) -> Result<Self, Error> {
-        let Some(parameter_sets) = C::parameter_sets(parameters) else {
+        if !C::accepts(parameters) {
             return Err(Error::invalid(format!(
                 "parameters are for a different codec: {}",
                 parameters.rfc6381_codec()
             )));
-        };
+        }
         Ok(Self {
             limits: PayloadLimits::default(),
             encoded_extensions: Vec::new(),
             aggregate: options.aggregate,
             parameter_set_insertion: options.parameter_set_insertion,
             parameters: parameters.clone(),
-            parameter_sets,
             insertion_pending: false,
             new_sets: Vec::new(),
             spare_set_bufs: Vec::new(),
@@ -286,26 +280,25 @@ impl<C: Codec> Packetizer<C> {
     }
 
     pub(crate) fn payload_format(&self) -> PayloadFormat {
-        C::payload_format(&self.parameters, &self.parameter_sets)
+        C::payload_format(&self.parameters)
     }
 
     /// Returns the payload format for `parameters`, or `None` if they're for
     /// a different codec.
     pub(crate) fn payload_format_for(parameters: &VideoParameters) -> Option<PayloadFormat> {
-        C::parameter_sets(parameters).map(|sets| C::payload_format(parameters, &sets))
+        C::accepts(parameters).then(|| C::payload_format(parameters))
     }
 
     pub(crate) fn set_parameters(&mut self, parameters: &VideoParameters) -> Result<(), Error> {
         if *parameters == self.parameters {
             return Ok(());
         }
-        let Some(parameter_sets) = C::parameter_sets(parameters) else {
+        if !C::accepts(parameters) {
             return Err(Error::invalid(format!(
                 "parameters are for a different codec: {}",
                 parameters.rfc6381_codec()
             )));
-        };
-        self.parameter_sets = parameter_sets;
+        }
         self.parameters = parameters.clone();
         Ok(())
     }
@@ -352,8 +345,9 @@ impl<C: Codec> Packetizer<C> {
         self.apply_new_sets(true);
         self.logged_mid_gop_change = false;
         if self.parameter_set_insertion == ParameterSetInsertion::EachKeyFrame {
-            for set in self.parameter_sets.clone() {
-                self.push_nal(Position::Complete, &[&set], sink);
+            let parameters = self.parameters.clone(); // cheap; see `VideoParameters`.
+            for set in parameters.parameter_sets() {
+                self.push_nal(Position::Complete, &[set], sink);
             }
         }
         for set in std::mem::take(&mut self.unparsed_sets) {
@@ -403,7 +397,7 @@ impl<C: Codec> Packetizer<C> {
             .rev()
             .map(|s| &s[..])
             .find(has_key)
-            .or_else(|| self.parameter_sets.iter().map(|s| &s[..]).find(has_key))
+            .or_else(|| self.parameters.parameter_sets().find(has_key))
     }
 
     /// Returns true if `set` matches the set with the same key in effect.
@@ -432,7 +426,7 @@ impl<C: Codec> Packetizer<C> {
         };
         let mut table = SetTable::default();
         let mut active_sps = None;
-        for set in &self.parameter_sets {
+        for set in self.parameters.parameter_sets() {
             let set = keyed(set)?;
             if set.key.kind == SetKind::Sps {
                 active_sps = Some(set.key.id);
@@ -482,9 +476,8 @@ impl<C: Codec> Packetizer<C> {
                 .map(|s| &s[..])
                 .find(|s| C::set_key(s).is_ok_and(|(k, _)| k == key))
                 .or_else(|| {
-                    self.parameter_sets
-                        .iter()
-                        .map(|s| &s[..])
+                    self.parameters
+                        .parameter_sets()
                         .find(|s| C::set_key(s).is_ok_and(|(k, _)| k == key))
                 });
             !before.is_some_and(|b| {

@@ -30,8 +30,7 @@
 use std::borrow::Cow;
 use std::num::NonZeroU8;
 use std::num::{NonZeroU16, NonZeroU32};
-
-use bytes::Bytes;
+use std::sync::Arc;
 
 use crate::rtp::ReceivedPacketRef;
 
@@ -355,30 +354,49 @@ pub enum ParametersRef<'a> {
 /// point; if so, the frame which changed them will have
 /// [`VideoFrameEnd::has_new_parameters`] set, and [`VideoFrameEnd::parameters`]
 /// and [`VideoDepacketizer::parameters`] will return the new value.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct VideoParameters {
+///
+/// This is a reference-counted handle: cloning it is cheap, and clones
+/// compare equal without comparing contents.
+#[derive(Clone)]
+pub struct VideoParameters(Arc<VideoParametersInner>);
+
+#[derive(PartialEq, Eq, Hash)]
+struct VideoParametersInner {
     all_pixel_dimensions: AllPixelDimensions,
-    rfc6381_codec: String,
+    rfc6381_codec: Box<str>,
     pixel_aspect_ratio: Option<(u32, u32)>,
     frame_rate: Option<(u32, u32)>,
-
-    /// For H.264/H.265, the `AVCDecoderConfigurationRecord` or
-    /// `HEVCDecoderConfigurationRecord`. Empty for other codecs.
-    decoder_config_record: Bytes,
-
-    /// For H.264/H.265, the parameter sets with Annex B start codes. Empty for other codecs.
-    #[cfg(any(feature = "h264", feature = "h265"))]
-    annex_b_parameter_sets: Bytes,
 
     /// The codec, for internal use in sample entry construction.
     ///
     /// This is more straightforward than reparsing the RFC 6381 codec string.
     codec: VideoCodec,
 
-    /// For H.264 and H.265, the parameter sets as raw NAL units, in the order
-    /// they're inserted in-band: (for H.265) VPS, then SPS, then PPS. Empty
-    /// for other codecs.
-    parameter_sets: Box<[Bytes]>,
+    /// For H.264/H.265, the `AVCDecoderConfigurationRecord` or
+    /// `HEVCDecoderConfigurationRecord`. Empty for other codecs.
+    decoder_config_record: Box<[u8]>,
+
+    /// For H.264/H.265, the parameter sets with Annex B start codes. Empty for other codecs.
+    annex_b_parameter_sets: Box<[u8]>,
+
+    /// For H.264 and H.265, each parameter set's raw NAL unit, as a range of
+    /// `annex_b_parameter_sets`, in the order they're inserted in-band: (for
+    /// H.265) VPS, then SPS, then PPS. Empty for other codecs.
+    parameter_sets: Box<[std::ops::Range<u32>]>,
+}
+
+impl PartialEq for VideoParameters {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl Eq for VideoParameters {}
+
+impl std::hash::Hash for VideoParameters {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state)
+    }
 }
 
 /// Public for fuzz testing.
@@ -390,6 +408,44 @@ pub struct AllPixelDimensions {
 }
 
 impl VideoParameters {
+    /// Returns parameters with the given fields. `parameter_sets` are raw NAL
+    /// units, in insertion order; see [`VideoParameters::parameter_sets`].
+    pub(crate) fn new(
+        codec: VideoCodec,
+        rfc6381_codec: String,
+        all_pixel_dimensions: AllPixelDimensions,
+        pixel_aspect_ratio: Option<(u32, u32)>,
+        frame_rate: Option<(u32, u32)>,
+        decoder_config_record: &[u8],
+        parameter_sets: &[&[u8]],
+    ) -> Self {
+        const START_CODE: [u8; 4] = [0, 0, 0, 1];
+        let mut annex_b = Vec::with_capacity(
+            parameter_sets
+                .iter()
+                .map(|s| START_CODE.len() + s.len())
+                .sum(),
+        );
+        let mut ranges = Vec::with_capacity(parameter_sets.len());
+        for set in parameter_sets {
+            annex_b.extend_from_slice(&START_CODE);
+            let start = u32::try_from(annex_b.len()).expect("parameter sets fit in u32");
+            annex_b.extend_from_slice(set);
+            let end = u32::try_from(annex_b.len()).expect("parameter sets fit in u32");
+            ranges.push(start..end);
+        }
+        Self(Arc::new(VideoParametersInner {
+            all_pixel_dimensions,
+            rfc6381_codec: rfc6381_codec.into_boxed_str(),
+            pixel_aspect_ratio,
+            frame_rate,
+            codec,
+            decoder_config_record: decoder_config_record.into(),
+            annex_b_parameter_sets: annex_b.into_boxed_slice(),
+            parameter_sets: ranges.into_boxed_slice(),
+        }))
+    }
+
     /// Returns parameters for the given H.264 parameter sets.
     ///
     /// It's sometimes useful to "fix" a video source's parameters, e.g.:
@@ -436,7 +492,7 @@ impl VideoParameters {
     /// [RFC-6381](https://tools.ietf.org/html/rfc6381) form, eg `avc1.4D401E`.
     // TODO: use https://github.com/dholroyd/rfc6381-codec crate once published?
     pub fn rfc6381_codec(&self) -> &str {
-        &self.rfc6381_codec
+        &self.0.rfc6381_codec
     }
 
     /// Returns a builder for an `.mp4` `VideoSampleEntry` box (as defined in
@@ -454,7 +510,7 @@ impl VideoParameters {
     ///
     /// See also [`coded_pixel_dimensions`](Self::coded_pixel_dimensions).
     pub fn pixel_dimensions(&self) -> (u32, u32) {
-        let (width, height) = self.all_pixel_dimensions.display;
+        let (width, height) = self.0.all_pixel_dimensions.display;
         (width.into(), height.into())
     }
 
@@ -473,7 +529,7 @@ impl VideoParameters {
     /// an extra 2 black pixels in each dimension. A decoder will crop the 32x32 video
     /// back to a display size of 30x30.
     pub fn coded_pixel_dimensions(&self) -> (u32, u32) {
-        let (width, height) = self.all_pixel_dimensions.coded;
+        let (width, height) = self.0.all_pixel_dimensions.coded;
         (width.into(), height.into())
     }
 
@@ -487,7 +543,7 @@ impl VideoParameters {
     /// pixel aspect ratio of `(1, 1)` while the latter has a pixel aspect ratio
     /// of `(40, 33)`.
     pub fn pixel_aspect_ratio(&self) -> Option<(u32, u32)> {
-        self.pixel_aspect_ratio
+        self.0.pixel_aspect_ratio
     }
 
     /// Returns the maximum frame rate in seconds as `(numerator, denominator)`,
@@ -501,7 +557,7 @@ impl VideoParameters {
     /// TODO: maybe return in clock rate units instead?
     /// TODO: expose fixed vs max distinction (see H.264 fixed_frame_rate_flag).
     pub fn frame_rate(&self) -> Option<(u32, u32)> {
-        self.frame_rate
+        self.0.frame_rate
     }
 
     /// Returns the parameter sets, as raw NAL units.
@@ -525,7 +581,9 @@ impl VideoParameters {
     /// aren't parameter changes. (An H.264 PPS's syntax gives trailing data
     /// meaning, and an H.265 VPS isn't parsed, so they're kept as is.)
     pub fn parameter_sets(&self) -> impl Iterator<Item = &[u8]> {
-        self.parameter_sets.iter().map(|s| &s[..])
+        self.0.parameter_sets.iter().map(|r| {
+            &self.0.annex_b_parameter_sets[crate::to_usize(r.start)..crate::to_usize(r.end)]
+        })
     }
 
     /// Returns the codec-specific "extra data" to feed to a decoder (such as
@@ -540,10 +598,10 @@ impl VideoParameters {
     pub fn extra_data(&self, format: FrameFormat) -> &[u8] {
         #[cfg(any(feature = "h264", feature = "h265"))]
         if format.h26x_framing == h26x::Framing::AnnexB {
-            return &self.annex_b_parameter_sets;
+            return &self.0.annex_b_parameter_sets;
         }
         let _ = format;
-        &self.decoder_config_record
+        &self.0.decoder_config_record
     }
 
     /// Returns the RTP payload format for sending a stream with these
@@ -560,14 +618,14 @@ impl VideoParameters {
 impl std::fmt::Debug for VideoParameters {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VideoParameters")
-            .field("rfc6381_codec", &self.rfc6381_codec)
-            .field("pixel_dimensions", &self.all_pixel_dimensions.display)
-            .field("coded_pixel_dimensions", &self.all_pixel_dimensions.coded)
-            .field("pixel_aspect_ratio", &self.pixel_aspect_ratio)
-            .field("frame_rate", &self.frame_rate)
+            .field("rfc6381_codec", &self.0.rfc6381_codec)
+            .field("pixel_dimensions", &self.0.all_pixel_dimensions.display)
+            .field("coded_pixel_dimensions", &self.0.all_pixel_dimensions.coded)
+            .field("pixel_aspect_ratio", &self.0.pixel_aspect_ratio)
+            .field("frame_rate", &self.0.frame_rate)
             .field(
                 "decoder_config_record",
-                &crate::hex::LimitedHex::new(&self.decoder_config_record, 256),
+                &crate::hex::LimitedHex::new(&self.0.decoder_config_record, 256),
             )
             .finish()
     }
@@ -596,10 +654,10 @@ impl VideoCodec {
 }
 
 impl VideoParameters {
-    /// Returns the parameter sets, if these parameters are for `codec`.
+    /// Returns true if these parameters are for `codec`.
     #[cfg(any(feature = "h264", feature = "h265"))]
-    pub(crate) fn sets_for(&self, codec: VideoCodec) -> Option<&[Bytes]> {
-        (self.codec == codec).then_some(&self.parameter_sets[..])
+    pub(crate) fn is_for(&self, codec: VideoCodec) -> bool {
+        self.0.codec == codec
     }
 }
 
@@ -623,7 +681,7 @@ impl VideoSampleEntryBuilder<'_> {
         let mut buf = Vec::new();
         write_mp4_box!(
             &mut buf,
-            self.params.codec.visual_sample_entry_box_type(),
+            self.params.0.codec.visual_sample_entry_box_type(),
             {
                 // SampleEntry, section 8.5.2.2.
                 buf.extend_from_slice(&0u32.to_be_bytes()[..]); // pre_defined + reserved
@@ -632,10 +690,10 @@ impl VideoSampleEntryBuilder<'_> {
                 // VisualSampleEntry, section 12.1.3.2.
                 buf.extend_from_slice(&[0; 16]);
                 buf.extend_from_slice(
-                    &self.params.all_pixel_dimensions.display.0.to_be_bytes()[..],
+                    &self.params.0.all_pixel_dimensions.display.0.to_be_bytes()[..],
                 );
                 buf.extend_from_slice(
-                    &self.params.all_pixel_dimensions.display.1.to_be_bytes()[..],
+                    &self.params.0.all_pixel_dimensions.display.1.to_be_bytes()[..],
                 );
                 buf.extend_from_slice(&[
                     0x00, 0x48, 0x00, 0x00, // horizresolution
@@ -654,17 +712,17 @@ impl VideoSampleEntryBuilder<'_> {
                 ]);
 
                 // Codec-specific portion.
-                match self.params.codec {
+                match self.params.0.codec {
                     #[cfg(feature = "h264")]
                     VideoCodec::H264 => {
                         write_mp4_box!(&mut buf, *b"avcC", {
-                            buf.extend_from_slice(&self.params.decoder_config_record);
+                            buf.extend_from_slice(&self.params.0.decoder_config_record);
                         });
                     }
                     #[cfg(feature = "h265")]
                     VideoCodec::H265 => {
                         write_mp4_box!(&mut buf, *b"hvcC", {
-                            buf.extend_from_slice(&self.params.decoder_config_record);
+                            buf.extend_from_slice(&self.params.0.decoder_config_record);
                         });
                     }
                     VideoCodec::Jpeg => {

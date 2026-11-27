@@ -17,8 +17,6 @@
 //!
 //! Retina matches this.
 
-use bytes::Bytes;
-
 use crate::buf::{BufRange, Mark, MarkBuf};
 use crate::inputs::{Input as _, Split};
 use crate::rtp::ReceivedPacketRef;
@@ -709,21 +707,19 @@ impl<Ctx: Clone> Depacketizer<Ctx> {
     ) {
         let meta = &pkt.meta;
         let new_parameters = match &self.parameters {
-            Some(p) if p.all_pixel_dimensions.coded == (width, height) => None,
-            _ => Some(VideoParameters {
-                all_pixel_dimensions: AllPixelDimensions {
+            Some(p) if p.coded_pixel_dimensions() == (u32::from(width), u32::from(height)) => None,
+            _ => Some(VideoParameters::new(
+                super::VideoCodec::Jpeg,
+                "mp4v.6C".to_owned(),
+                AllPixelDimensions {
                     coded: (width, height),
                     display: (width, height),
                 },
-                rfc6381_codec: "mp4v.6C".to_owned(),
-                pixel_aspect_ratio: None,
-                frame_rate: None,
-                decoder_config_record: Bytes::new(),
-                #[cfg(any(feature = "h264", feature = "h265"))]
-                annex_b_parameter_sets: Bytes::new(),
-                codec: super::VideoCodec::Jpeg,
-                parameter_sets: Box::default(),
-            }),
+                None,
+                None,
+                &[],
+                &[],
+            )),
         };
         let accumulate = handler.frame_start(&mut VideoFrameStart {
             is_usable: true,

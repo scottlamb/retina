@@ -287,10 +287,7 @@ impl<Ctx: Clone> Analyzer<Ctx> {
     /// Returns an [`crate::codec::ErrorKind::Invalid`] error if `parameters`
     /// aren't for H.265.
     pub fn with_parameters(parameters: &VideoParameters) -> Result<Self, Error> {
-        if parameters
-            .sets_for(super::super::VideoCodec::H265)
-            .is_none()
-        {
+        if !parameters.is_for(super::super::VideoCodec::H265) {
             return Err(Error::invalid("parameters aren't for an H.265 stream"));
         }
         let p = InternalParameters::from_sets(parameters.parameter_sets(), false)?;

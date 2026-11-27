@@ -276,16 +276,6 @@ impl Iterator for NalUnits<'_> {
 #[cfg(any(feature = "unstable-send", test))]
 impl std::iter::FusedIterator for NalUnits<'_> {}
 
-/// Returns the given parameter set NALs, each preceded by [`ANNEX_B_START_CODE`].
-pub(super) fn annex_b_parameter_sets(nals: &[&[u8]]) -> bytes::Bytes {
-    let mut buf = Vec::with_capacity(nals.iter().map(|n| 4 + n.len()).sum());
-    for nal in nals {
-        buf.extend_from_slice(&ANNEX_B_START_CODE);
-        buf.extend_from_slice(nal);
-    }
-    buf.into()
-}
-
 /// Returns true if the given VCL NAL body begins a picture.
 ///
 /// This checks the first bit after the NAL header: H.264's `first_mb_in_slice`

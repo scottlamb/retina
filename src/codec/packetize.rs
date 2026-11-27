@@ -520,7 +520,7 @@ impl VideoPacketizer {
         parameters: &VideoParameters,
         options: VideoPacketizerOptions,
     ) -> Result<Self, Error> {
-        match &parameters.codec {
+        match &parameters.0.codec {
             #[cfg(feature = "h264")]
             VideoCodec::H264 => super::h264::Packetizer::new(parameters, options)
                 .map(|p| Self(VideoPacketizerInner::H264(Box::new(p)))),
@@ -843,7 +843,7 @@ pub(super) fn audio_payload_format(parameters: &AudioParameters) -> Option<Paylo
 
 /// Returns the payload format for `parameters`, if they can be packetized.
 pub(super) fn payload_format(parameters: &VideoParameters) -> Option<PayloadFormat> {
-    match &parameters.codec {
+    match &parameters.0.codec {
         #[cfg(feature = "h264")]
         VideoCodec::H264 => super::h264::Packetizer::payload_format_for(parameters),
         #[cfg(feature = "h265")]
