@@ -143,6 +143,18 @@ impl<Ctx: Clone> Depacketizer<Ctx> {
 
         let parameters = match format_specific_params {
             None => None,
+            // The sprop parameters are optional (RFC 7798 section 7.1); without them
+            // the parameter sets come in-band.
+            Some(fp)
+                if !FmtpParser::new(fp)
+                    .any(|(k, _)| matches!(k, "sprop-vps" | "sprop-sps" | "sprop-pps")) =>
+            {
+                tracing::debug!(
+                    fmtp = ?fp,
+                    "No parameter sets in H.265 format-specific-params; expecting them in-band"
+                );
+                None
+            }
             Some(fp) => match InternalParameters::parse_format_specific_params(fp) {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -2094,6 +2106,18 @@ mod tests {
             o => panic!("unexpected pull result: {o:?}"),
         }
         assert!(d.pull().is_none());
+    }
+
+    /// RFC 7798 section 7.1 makes the sprop parameters optional.
+    #[test]
+    fn fmtp_without_sprop() {
+        init_logging();
+        let d = super::Depacketizer::<crate::PacketContext>::new(
+            90_000,
+            Some("profile-id=1;tx-mode=SRST"),
+        )
+        .unwrap();
+        assert!(d.parameters().is_none());
     }
 
     #[test]

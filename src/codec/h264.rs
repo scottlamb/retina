@@ -199,6 +199,15 @@ impl<Ctx: Clone> Depacketizer<Ctx> {
 
         let parameters = match format_specific_params {
             None => None,
+            // The sprop parameters are optional (RFC 6184 section 8.1); without them
+            // the parameter sets come in-band.
+            Some(fp) if !FmtpParser::new(fp).any(|(k, _)| matches!(k, "sprop-parameter-sets")) => {
+                tracing::debug!(
+                    fmtp = ?fp,
+                    "No parameter sets in H.264 format-specific-params; expecting them in-band"
+                );
+                None
+            }
             Some(fp) => match InternalParameters::parse_format_specific_params(fp) {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -1877,6 +1886,18 @@ mod tests {
         init_logging();
         assert!(super::InternalParameters::parse_format_specific_params("").is_err());
         assert!(super::InternalParameters::parse_format_specific_params(" ").is_err());
+    }
+
+    /// RFC 6184 section 8.1 makes `sprop-parameter-sets` optional.
+    #[test]
+    fn fmtp_without_sprop() {
+        init_logging();
+        let d = super::Depacketizer::<crate::PacketContext>::new(
+            90_000,
+            Some("packetization-mode=1;profile-level-id=42e01f"),
+        )
+        .unwrap();
+        assert!(d.parameters().is_none());
     }
 
     /// Tests parsing parameters from GW Security camera, which erroneously puts
