@@ -617,3 +617,6 @@ mod tests {
         assert_eq!(pkt.payload().to_vec(), b"ello");
     }
 }
+
+#[cfg(test)]
+mod proptests;
