@@ -243,6 +243,11 @@ impl<Ctx: Clone> Depacketizer<Ctx> {
         self.test_format = format;
     }
 
+    /// See [`super::VideoDepacketizer::with_first_seq`].
+    pub(super) fn set_first_seq(&mut self, first_seq: u64) {
+        self.analyzer.set_first_seq(first_seq);
+    }
+
     pub(super) fn check_invariants(&self) {
         if !matches!(self.input_state, DepacketizerInputState::PreMark(_)) {
             assert!(self.analyzer.is_idle());

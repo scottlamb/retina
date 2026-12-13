@@ -56,6 +56,11 @@ pub struct Analyzer<Ctx> {
 
     decodability: DecodabilityState,
 
+    /// The POC of the previous `TemporalId` 0 picture other than a RASL,
+    /// RADL, or sub-layer non-reference picture (`prevTid0Pic`, H.265
+    /// section 8.3.1), if any.
+    prev_tid0_poc: Option<i32>,
+
     /// True if the next picture is the first, or the first after an end of
     /// sequence or end of bitstream NAL unit.
     after_eos: bool,
@@ -173,8 +178,15 @@ struct FrameMeta {
     /// committed (after any in-band `new_params`) when the frame ends.
     param_override: Option<ParametersOverride>,
 
+    /// The picture's POC and reference picture set, from its first slice
+    /// segment header, once complete and if parsed successfully.
+    pic_refs: Option<crate::codec::deps::PicRefs>,
+
+    /// The picture's POC if it's a `prevTid0Pic` candidate.
+    tid0_poc: Option<i32>,
+
     /// True once the first slice segment header has been parsed (or found
-    /// unparseable) through its references.
+    /// unparseable) for `pic_refs` and `tid0_poc`.
     pic_refs_parsed: bool,
 
     /// The SPS the picture's PPS refers to, if it's not the one active
@@ -235,6 +247,8 @@ impl Default for FrameMeta {
             first_vcl_starts_picture: None,
             last_nal_hdr: None,
             param_override: None,
+            pic_refs: None,
+            tid0_poc: None,
             pic_refs_parsed: false,
             activate: None,
             corrupt: None,
@@ -292,6 +306,25 @@ impl<Ctx: Clone> Analyzer<Ctx> {
         }
         let p = InternalParameters::from_sets(parameters.parameter_sets(), false)?;
         Ok(Self::with_internal_parameters(Some(p)))
+    }
+
+    pub_if_unstable_frame_deps! {
+        /// Numbers frames' [`crate::codec::deps::FrameDeps::seq`] from
+        /// `first_seq`, as
+        /// [`crate::codec::VideoDepacketizer::with_first_seq`] does.
+        ///
+        /// # Panics
+        ///
+        /// If `first_seq` is 0, which means unset.
+        #[must_use]
+        pub fn with_first_seq(mut self, first_seq: u64) -> Self {
+            self.set_first_seq(first_seq);
+            self
+        }
+    }
+
+    pub(crate) fn set_first_seq(&mut self, first_seq: u64) {
+        self.decodability.set_first_seq(first_seq);
     }
 }
 
@@ -521,6 +554,7 @@ impl<Ctx: Clone> Analyzer<Ctx> {
             nals: Vec::new(),
             au: None,
             decodability: DecodabilityState::default(),
+            prev_tid0_poc: None,
             after_eos: true,
             lost: true,
             prev_timestamp: None,
@@ -655,6 +689,7 @@ impl<Ctx: Clone> Analyzer<Ctx> {
         };
         let view = AuView {
             parameters: &self.parameters,
+            prev_tid0_poc: self.prev_tid0_poc,
             after_eos: self.after_eos,
             nals: &self.nals,
             pieces: &self.pieces,
@@ -697,6 +732,7 @@ impl<Ctx: Clone> Analyzer<Ctx> {
         }
         let view = AuView {
             parameters: &self.parameters,
+            prev_tid0_poc: self.prev_tid0_poc,
             after_eos: self.after_eos,
             nals: &self.nals,
             pieces: &self.pieces,
@@ -810,6 +846,12 @@ impl<Ctx: Clone> Analyzer<Ctx> {
                 missing_prefix,
                 is_rasl: au.meta.is_rasl,
                 breaks_link: au.meta.starts_sequence,
+                temporal_id: au
+                    .meta
+                    .min_temporal_id_plus1
+                    .map_or(0, |t| t.saturating_sub(1)),
+                pic_refs: au.meta.pic_refs.as_ref(),
+                deps: Default::default(),
                 timestamp: au.timestamp,
                 ctx: &au.start_ctx,
                 extensions: au.extensions,
@@ -832,6 +874,12 @@ impl<Ctx: Clone> Analyzer<Ctx> {
             missing_prefix,
             is_rasl: au.meta.is_rasl,
             breaks_link: au.meta.starts_sequence,
+            temporal_id: au
+                .meta
+                .min_temporal_id_plus1
+                .map_or(0, |t| t.saturating_sub(1)),
+            pic_refs: au.meta.pic_refs.as_ref(),
+            deps: Default::default(),
             timestamp: au.timestamp,
             start_ctx: &au.start_ctx,
             extensions: au.extensions,
@@ -850,6 +898,9 @@ impl<Ctx: Clone> Analyzer<Ctx> {
                 has_new_parameters,
             }),
         });
+        if let Some(poc) = au.meta.tid0_poc {
+            self.prev_tid0_poc = Some(poc);
+        }
         Ok(())
     }
 }
@@ -858,6 +909,7 @@ impl<Ctx: Clone> Analyzer<Ctx> {
 /// separately from it.
 struct AuView<'a> {
     parameters: &'a Option<InternalParameters>,
+    prev_tid0_poc: Option<i32>,
     after_eos: bool,
     nals: &'a [Nal],
     pieces: &'a [BufRange],
@@ -987,8 +1039,8 @@ impl AuView<'_> {
             .map(|hdr| (hdr, &self.pieces[piece_idx..], false))
     }
 
-    /// Parses the first slice segment header through the picture's POC and
-    /// references.
+    /// Parses the first slice segment header for the picture's POC and
+    /// references, setting `au.meta.pic_refs` and `au.meta.tid0_poc`.
     ///
     /// Returns `Err(NeedMoreData)` if the slice segment is incomplete and
     /// ends within the part of its header that's needed.
@@ -1084,7 +1136,12 @@ impl AuView<'_> {
             return Ok(());
         };
         match sp.parse_refs(hdr, r) {
-            Ok(_) => {}
+            Ok(refs) => {
+                let (pic_refs, tid0_poc) =
+                    pic_refs(hdr, &refs, sp, self.prev_tid0_poc, au.meta.starts_sequence);
+                au.meta.pic_refs = pic_refs;
+                au.meta.tid0_poc = tid0_poc;
+            }
             Err(nal::SliceError::Incomplete) => return Err(NeedMoreData),
             Err(nal::SliceError::Invalid(e)) => {
                 au.meta.corrupt = Some(format!("invalid slice segment header: {e}"));
@@ -1224,6 +1281,9 @@ impl AuView<'_> {
                 missing_prefix: au.after_loss && au.meta.first_vcl_starts_picture != Some(true),
                 is_rasl,
                 breaks_link: au.meta.starts_sequence,
+                temporal_id: min_temporal_id_plus1.map_or(0, |t| t.saturating_sub(1)),
+                pic_refs: au.meta.pic_refs.as_ref(),
+                deps: Default::default(),
                 timestamp: au.timestamp,
                 ctx: &au.start_ctx,
                 extensions: au.extensions,
@@ -1261,6 +1321,88 @@ fn starts_sequence(t: nal::UnitType, after_eos: bool) -> bool {
         nal::UnitType::CraNut => after_eos,
         _ => false,
     }
+}
+
+/// Derives a picture's POC (H.265 section 8.3.1) and reference picture set
+/// (section 8.3.2) from its slice segment header.
+///
+/// `starts_sequence` is from the function of that name. Such a picture resets
+/// the POC's most significant bits, and empties the reference picture set,
+/// whatever its slice segment header says.
+///
+/// Returns the references, or `None` if they overflow, and the POC if the
+/// picture is a `prevTid0Pic` candidate. A POC that doesn't fit in 32 bits,
+/// as in a corrupt stream, wraps.
+fn pic_refs(
+    hdr: nal::Header,
+    refs: &nal::SliceRefs,
+    sp: &nal::SliceParams,
+    prev_tid0_poc: Option<i32>,
+    starts_sequence: bool,
+) -> (Option<crate::codec::deps::PicRefs>, Option<i32>) {
+    use crate::codec::deps::{PicRefs, PocRef};
+    let t = hdr.unit_type();
+    let max_lsb = sp.max_pic_order_cnt_lsb() as i32;
+    let lsb = refs.pic_order_cnt_lsb as i32;
+    let msb = match prev_tid0_poc {
+        Some(prev) if !starts_sequence => {
+            let prev_lsb = prev & (max_lsb - 1);
+            let prev_msb = prev - prev_lsb;
+            if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
+                prev_msb.wrapping_add(max_lsb)
+            } else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
+                prev_msb.wrapping_sub(max_lsb)
+            } else {
+                prev_msb
+            }
+        }
+        _ => 0,
+    };
+    let poc = msb + lsb;
+    let tid0 = hdr.nuh_temporal_id_plus1() == 1
+        && !matches!(
+            t,
+            nal::UnitType::RadlN
+                | nal::UnitType::RadlR
+                | nal::UnitType::RaslN
+                | nal::UnitType::RaslR
+        )
+        && !t.is_sub_layer_non_reference();
+    let mut out = PicRefs {
+        poc,
+        ..PicRefs::default()
+    };
+    if starts_sequence {
+        return (Some(out), tid0.then_some(poc));
+    }
+    let mut ok = true;
+    for (d, used) in refs.short_term.entries() {
+        ok &= out
+            .push(PocRef {
+                poc: poc.wrapping_add(d),
+                lsb_mask: u32::MAX,
+                curr: used,
+            })
+            .is_ok();
+    }
+    for lt in refs.long_term() {
+        let r = match lt.delta_poc_msb_cycle {
+            None => PocRef {
+                poc: lt.poc_lsb as i32,
+                lsb_mask: (max_lsb - 1) as u32,
+                curr: lt.used,
+            },
+            Some(cycle) => PocRef {
+                poc: poc
+                    .wrapping_sub((cycle as i32).wrapping_mul(max_lsb))
+                    .wrapping_sub(lsb - lt.poc_lsb as i32),
+                lsb_mask: u32::MAX,
+                curr: lt.used,
+            },
+        };
+        ok &= out.push(r).is_ok();
+    }
+    (ok.then_some(out), tid0.then_some(poc))
 }
 
 /// Returned when the first slice segment header is incomplete.
@@ -1479,11 +1621,78 @@ mod tests {
         }
     }
 
-    /// Checks that `frame_start` waits only for the part of its first slice
-    /// segment header that's needed, not the whole NAL, and data is released
-    /// as it's delivered.
+    /// Reports tier 1 references from slice headers: a Dahua "Smart Codec"
+    /// stream, whose IDR is a long-term reference for its refresh frames, and
+    /// each other P frame references the previous frame. The slices are
+    /// truncated after their headers.
     #[test]
-    fn frame_start_while_streaming_slice() {
+    fn smart_codec_references() {
+        fn hex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        let aus: Vec<Vec<Vec<u8>>> = [
+            &[
+                "40010c01ffff016000000300b00000030000030099bc0c0000030004000003007aa8",
+                "420101016000000300b00000030000030099a001502005f1634f92452fcdc14181410000030001000003001ea1",
+                "4401c0f2c68d03b240",
+                "2601af1378772b3636c4f4f4ffa2a3f49e005f58f8ffd3bc20d364ebb6e90201ee0926783ebb8f8d",
+            ][..],
+            &["0201d0000b400017085bc0f3eaec000a119f2f9261695f9001a12c0130615002161660e2f808db25"],
+            &["0201d000117400007085bcf3eaec000a119f2f9261695f9054024e10c918003c56301daa86774604"],
+            &["0201d000197400007085bcf3eaec000a119f2f92616a828f5d90014cf180023c36007c7a17e91325"],
+        ]
+        .iter()
+        .map(|au| au.iter().map(|n| hex(n)).collect())
+        .collect();
+
+        #[derive(Default)]
+        struct Deps(Vec<crate::codec::deps::FrameDeps>);
+        impl VideoHandler<u32> for Deps {
+            fn frame_start(&mut self, _: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                Accumulate::No
+            }
+            fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, u32>) {
+                self.0.push(*fe.deps());
+            }
+        }
+
+        let mut a = Analyzer::new();
+        let mut h = Deps::default();
+        for (i, au) in aus.iter().enumerate() {
+            let mut buf = MarkBuf::new(4096);
+            a.start_au(ts(), i as u32);
+            for nal in au {
+                let pos = append_data(&mut buf, nal);
+                a.push_nal(&buf, pos, nal.len()).unwrap();
+            }
+            a.finish_au(&buf, &(i as u32), &mut h);
+        }
+        let sorted = |it: &mut dyn Iterator<Item = u64>| {
+            let mut v: Vec<u64> = it.collect();
+            v.sort_unstable();
+            v
+        };
+        let [idr, refresh, p2, p3] = &h.0[..] else {
+            panic!("{:?}", h.0);
+        };
+        assert_eq!(sorted(&mut idr.refs()), [] as [u64; 0]);
+        assert_eq!(sorted(&mut refresh.refs()), [idr.seq()]);
+        assert_eq!(sorted(&mut refresh.live()), [idr.seq(), refresh.seq()]);
+        assert_eq!(sorted(&mut p2.refs()), [refresh.seq()]);
+        assert_eq!(sorted(&mut p2.live()), [idr.seq(), refresh.seq(), p2.seq()]);
+        assert_eq!(sorted(&mut p3.refs()), [p2.seq()]);
+        assert_eq!(sorted(&mut p3.live()), [idr.seq(), p2.seq(), p3.seq()]);
+    }
+
+    /// Checks that tier 1 references are available at `frame_start` while the
+    /// slice NAL is still arriving: `frame_start` waits only for the part of
+    /// its first slice segment header that's needed, not the whole NAL, and
+    /// data is released as it's delivered.
+    #[test]
+    fn references_at_frame_start_while_streaming() {
         fn hex(s: &str) -> Vec<u8> {
             (0..s.len())
                 .step_by(2)
@@ -1499,21 +1708,28 @@ mod tests {
             "2601af1378772b3636c4f4f4ffa2a3f49e005f58f8ffd3bc20d364ebb6e90201ee0926783ebb8f8d";
         let refresh =
             hex("0201d0000b400017085bc0f3eaec000a119f2f9261695f9001a12c0130615002161660e2f808db25");
+        // Altered from temporal id 0 to 1, to check frame_start's temporal
+        // id while the slice is still streaming.
         let p2 =
-            hex("0201d000117400007085bcf3eaec000a119f2f9261695f9054024e10c918003c56301daa86774604");
+            hex("0202d000117400007085bcf3eaec000a119f2f9261695f9054024e10c918003c56301daa86774604");
 
         #[derive(Default)]
         struct H {
-            starts: usize,
-            ends: usize,
+            starts: Vec<crate::codec::deps::FrameDeps>,
+            ends: Vec<crate::codec::deps::FrameDeps>,
+            data_before_end: usize,
         }
         impl VideoHandler<u32> for H {
-            fn frame_start(&mut self, _: &mut VideoFrameStart<'_, u32>) -> Accumulate {
-                self.starts += 1;
+            fn frame_start(&mut self, fs: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                self.starts.push(*fs.deps());
+                self.data_before_end = 0;
                 Accumulate::No
             }
-            fn frame_end(&mut self, _: &mut VideoFrameEnd<'_, u32>) {
-                self.ends += 1;
+            fn data(&mut self, _: &crate::codec::VideoData<'_>) {
+                self.data_before_end += 1;
+            }
+            fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, u32>) {
+                self.ends.push(*fe.deps());
             }
         }
 
@@ -1531,7 +1747,9 @@ mod tests {
         let pos = append_data(&mut buf, &refresh);
         a.push_nal(&buf, pos, refresh.len()).unwrap();
         a.finish_au(&buf, &1, &mut h);
-        assert_eq!((h.starts, h.ends), (2, 2));
+        let [idr_deps, refresh_deps] = h.ends[..] else {
+            panic!("{:?}", h.ends);
+        };
 
         // Stream the next slice a byte at a time.
         a.start_au(ts(), 2);
@@ -1542,7 +1760,7 @@ mod tests {
             let pos = append_data(&mut buf, std::slice::from_ref(b));
             a.extend_nal(&buf, pos, 1).unwrap();
             a.stream(&buf, &mut h);
-            if h.starts == 3 && started_after.is_none() {
+            if h.starts.len() == 3 && started_after.is_none() {
                 started_after = Some(i + 1);
                 assert!(!a.has_mark(), "delivered data is released");
             }
@@ -1555,7 +1773,220 @@ mod tests {
         );
         a.finish_nal().unwrap();
         a.finish_au(&buf, &2, &mut h);
-        assert_eq!((h.starts, h.ends), (3, 3));
+        let start = h.starts[2];
+        assert_eq!(h.ends[2], start, "frame_start's deps are final");
+        assert_eq!(start.temporal_id(), 1);
+        let mut live: Vec<u64> = start.live().collect();
+        live.sort_unstable();
+        assert_eq!(
+            live,
+            [idr_deps.seq(), refresh_deps.seq(), start.seq()],
+            "tier 1: the long-term IDR is still live"
+        );
+        assert_eq!(start.refs().collect::<Vec<_>>(), [refresh_deps.seq()]);
+    }
+
+    /// After an IRAP picture that starts a sequence (a BLA picture, or a CRA
+    /// picture after an end of sequence NAL unit), RASL pictures aren't usable
+    /// even without loss, as decoders discard them. Their references don't
+    /// match pictures from before it, even with the same POC.
+    #[test]
+    fn rasl_after_sequence_start() {
+        use crate::codec::deps::{DecodeTracker, FrameDeps};
+        use base64::Engine as _;
+        let b64 = |s| base64::engine::general_purpose::STANDARD.decode(s).unwrap();
+        let vps = b64("QAEMAf//AWAAAAMAkAAAAwAAAwA/LAwAAgAAAwAoAAIAAgACgA==");
+        let sps = b64("QgEBAWAAAAMAkAAAAwAAAwA/oAUCAXFlLkkyS7I=");
+        let pps = b64("RAHA8vAzJA==");
+
+        /// Returns a slice segment with the given POC (which must fit in the
+        /// SPS's 8 bits of LSBs) and short-term RPS of `(POC, used)`: negative
+        /// deltas from closest to furthest, then positive likewise.
+        fn slice(unit_type: u8, poc: i32, rps: &[(i32, bool)]) -> Vec<u8> {
+            fn ue(bits: &mut String, v: u32) {
+                let b = format!("{:b}", v + 1);
+                bits.push_str(&"0".repeat(b.len() - 1));
+                bits.push_str(&b);
+            }
+            let mut b = "1".to_owned(); // first_slice_segment_in_pic_flag
+            if unit_type >= 16 {
+                b.push('0'); // no_output_of_prior_pics_flag
+            }
+            ue(&mut b, 0); // slice_pic_parameter_set_id
+            ue(&mut b, if unit_type >= 16 { 2 } else { 0 }); // slice_type: I or B
+            b.push_str(&format!("{poc:08b}")); // slice_pic_order_cnt_lsb
+            b.push('0'); // short_term_ref_pic_set_sps_flag
+            b.push('0'); // inter_ref_pic_set_prediction_flag
+            let (neg, pos): (Vec<_>, Vec<_>) = rps.iter().partition(|(p, _)| *p < poc);
+            ue(&mut b, neg.len() as u32);
+            ue(&mut b, pos.len() as u32);
+            for side in [neg, pos] {
+                let mut prev = poc;
+                for (p, used) in side {
+                    ue(&mut b, p.abs_diff(prev) - 1);
+                    b.push(if used { '1' } else { '0' });
+                    prev = p;
+                }
+            }
+            b.push('1');
+            while b.len() % 8 != 0 {
+                b.push('0');
+            }
+            let mut nal = vec![unit_type << 1, 1];
+            nal.extend(
+                (0..b.len())
+                    .step_by(8)
+                    .map(|i| u8::from_str_radix(&b[i..i + 8], 2).unwrap()),
+            );
+            nal.extend_from_slice(b"slice");
+            nal
+        }
+
+        /// Records `(is_usable, deps)`, checking that `frame_start`'s match.
+        #[derive(Default)]
+        struct H(Vec<(bool, FrameDeps)>, Option<(bool, FrameDeps)>);
+        impl VideoHandler<u32> for H {
+            fn frame_start(&mut self, fs: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                self.1 = Some((fs.is_usable(), *fs.deps()));
+                Accumulate::No
+            }
+            fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, u32>) {
+                let end = (fe.is_usable(), *fe.deps());
+                assert_eq!(self.1.take(), Some(end));
+                self.0.push(end);
+            }
+            fn loss(&mut self, l: &Loss<'_, u32>) {
+                panic!("{:?}", l.reason);
+            }
+        }
+
+        const TRAIL_R: u8 = 1;
+        const RADL_R: u8 = 7;
+        const RASL_R: u8 = 9;
+        const BLA_W_LP: u8 = 16;
+        const CRA: u8 = 21;
+        const IDR: &[u8] = b"\x26\x01\xaeidr"; // IDR_W_RADL.
+        const EOS: &[u8] = b"\x48\x01";
+        const EOB: &[u8] = b"\x4a\x01";
+        let trail = slice(TRAIL_R, 5, &[(0, true)]);
+        let irap = |t| slice(t, 10, &[(5, false)]);
+        let (cra, bla) = (irap(CRA), irap(BLA_W_LP));
+
+        // The access units from the previous GOP's end through the IRAP
+        // picture, and whether the IRAP picture starts a sequence.
+        type Au<'a> = &'a [&'a [u8]];
+        let cases: [(&str, &[Au<'_>], bool); 6] = [
+            ("CRA", &[&[&trail], &[&cra]], false),
+            ("BLA", &[&[&trail], &[&bla]], true),
+            ("EOS ending an AU", &[&[&trail, EOS], &[&cra]], true),
+            ("EOS alone", &[&[&trail], &[EOS], &[&cra]], true),
+            ("EOS starting an AU", &[&[&trail], &[EOS, &cra]], true),
+            ("EOB", &[&[&trail, EOB], &[&cra]], true),
+        ];
+        // In pieces, frames start with their first slice still in progress.
+        let runs = cases.iter().flat_map(|c| [(c, false), (c, true)]);
+        for (&(name, aus, starts_sequence), in_pieces) in runs {
+            let mut buf = MarkBuf::new(4096);
+            let mut a = Analyzer::new();
+            let mut h = H::default();
+            let mut ctx = 0;
+            let mut au = |nals: &[&[u8]]| {
+                a.start_au(ts(), ctx);
+                for nal in nals {
+                    if in_pieces {
+                        a.start_nal(&nal[..2], &buf, buf.end(), 0).unwrap();
+                        for piece in nal[2..].chunks(1) {
+                            let pos = append_data(&mut buf, piece);
+                            a.extend_nal(&buf, pos, piece.len()).unwrap();
+                            a.stream(&buf, &mut h);
+                        }
+                        a.finish_nal().unwrap();
+                    } else {
+                        let pos = append_data(&mut buf, nal);
+                        a.push_nal(&buf, pos, nal.len()).unwrap();
+                        a.stream(&buf, &mut h);
+                    }
+                }
+                a.finish_au(&buf, &ctx, &mut h);
+                ctx += 1;
+            };
+            au(&[&vps, &sps, &pps, IDR]);
+            for nals in aus {
+                au(nals);
+            }
+
+            // The first RASL picture's POC 5 reference is from before the IRAP
+            // picture; the second references only the IRAP picture.
+            au(&[&slice(RASL_R, 8, &[(5, true), (10, true)])]);
+            au(&[&slice(RASL_R, 7, &[(10, true)])]);
+            au(&[&slice(RADL_R, 9, &[(10, true)])]);
+            au(&[&slice(TRAIL_R, 12, &[(10, true)])]);
+
+            // The next CRA picture is an ordinary one, and so are its RASL
+            // pictures.
+            au(&[&slice(CRA, 20, &[(12, false)])]);
+            au(&[&slice(RASL_R, 18, &[(12, true), (20, true)])]);
+
+            let usable: Vec<bool> = h.0.iter().map(|(u, _)| *u).collect();
+            let r = !starts_sequence;
+            assert_eq!(
+                usable,
+                [true, true, true, r, r, true, true, true, true],
+                "{name}"
+            );
+            let mut tracker = DecodeTracker::default();
+            for (i, (usable, deps)) in h.0.iter().enumerate() {
+                assert_eq!(tracker.can_use(deps), *usable, "{name} frame {i}: {deps:?}");
+                if *usable {
+                    tracker.delivered(deps);
+                }
+            }
+            let sorted = |it: &mut dyn Iterator<Item = u64>| {
+                let mut v: Vec<u64> = it.collect();
+                v.sort_unstable();
+                v
+            };
+            let d = |i: usize| h.0[i].1;
+            let (trail, irap) = (d(1).seq(), d(2).seq());
+            let irap_live = if r { vec![trail, irap] } else { vec![irap] };
+            assert_eq!(sorted(&mut d(2).live()), irap_live, "{name}");
+            if r {
+                assert_eq!(sorted(&mut d(3).refs()), [trail, irap], "{name}");
+            }
+            assert_eq!(sorted(&mut d(5).refs()), [irap], "{name}");
+            assert_eq!(sorted(&mut d(6).refs()), [irap], "{name}");
+        }
+
+        // The first picture starts a sequence.
+        let mut buf = MarkBuf::new(4096);
+        let mut a = Analyzer::new();
+        let mut h = H::default();
+        let rasl = slice(RASL_R, 8, &[(10, true)]);
+        for (i, nals) in [&[&vps, &sps, &pps, &cra][..], &[&rasl]].iter().enumerate() {
+            a.start_au(ts(), i as u32);
+            for nal in *nals {
+                let pos = append_data(&mut buf, nal);
+                a.push_nal(&buf, pos, nal.len()).unwrap();
+            }
+            a.finish_au(&buf, &(i as u32), &mut h);
+        }
+        let [(true, cra), (false, rasl)] = h.0[..] else {
+            panic!("{:?}", h.0);
+        };
+        let mut tracker = DecodeTracker::default();
+        assert!(tracker.can_use(&cra));
+        tracker.delivered(&cra);
+        assert!(!tracker.can_use(&rasl));
+    }
+
+    #[test]
+    #[should_panic(expected = "extend_nal without start_nal")]
+    fn extend_nal_without_start_nal() {
+        let mut buf = MarkBuf::new(64);
+        let mut a = Analyzer::<u32>::new();
+        a.start_au(ts(), 0);
+        let pos = append_data(&mut buf, b"x");
+        let _ = a.extend_nal(&buf, pos, 1);
     }
 
     /// Exercises the public interface as a non-RTP transport would, including

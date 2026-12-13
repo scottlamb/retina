@@ -177,6 +177,15 @@ pub struct VideoFrameStart<'a, Ctx> {
     /// * H.264: a recovery point with `broken_link_flag` 1 (section D.2.8).
     ///   Not set for an IDR picture, which has no such pictures.
     pub(crate) breaks_link: bool,
+
+    /// The frame's temporal ID, or 0 if the codec doesn't say.
+    pub(crate) temporal_id: u8,
+
+    /// The picture's POC and reference picture set, if known (H.265).
+    pub(crate) pic_refs: Option<&'a super::deps::PicRefs>,
+
+    /// Set by `DecodabilityTracker`.
+    pub(crate) deps: super::deps::FrameDeps,
     pub(crate) parameters: Option<&'a VideoParameters>,
 
     /// For H.264 and H.265, where [`VideoFrameStart::set_parameters`] stores
@@ -243,6 +252,22 @@ impl<Ctx> VideoFrameStart<'_, Ctx> {
     #[inline]
     pub fn is_usable(&self) -> bool {
         self.is_usable
+    }
+
+    pub_if_unstable_frame_deps! {
+        /// Returns the frame's dependencies.
+        ///
+        /// The depacketizer delays `frame_start` until the first slice's
+        /// header has arrived. The deps come from that header, so they match
+        /// [`VideoFrameEnd::deps`] unless the stream breaks the rule that all
+        /// slices of a picture agree. For example, a nonconforming H.264
+        /// picture can have slices that disagree on whether `nal_ref_idc` is
+        /// zero. Then the slices that follow can change `is_disposable` and
+        /// the reference set. [`VideoFrameEnd::deps`] has the final values.
+        #[inline]
+        pub fn deps(&self) -> &super::deps::FrameDeps {
+            &self.deps
+        }
     }
 
     /// Returns if this frame appears to set new parameters.
@@ -438,6 +463,15 @@ pub struct VideoFrameEnd<'a, Ctx> {
     /// * H.264: a recovery point with `broken_link_flag` 1 (section D.2.8).
     ///   Not set for an IDR picture, which has no such pictures.
     pub(crate) breaks_link: bool,
+
+    /// The frame's temporal ID, or 0 if the codec doesn't say.
+    pub(crate) temporal_id: u8,
+
+    /// The picture's POC and reference picture set, if known (H.265).
+    pub(crate) pic_refs: Option<&'a super::deps::PicRefs>,
+
+    /// Set by `DecodabilityTracker`.
+    pub(crate) deps: super::deps::FrameDeps,
     pub(crate) body: FrameBody<'a>,
 }
 
@@ -569,6 +603,20 @@ impl<Ctx> VideoFrameEnd<'_, Ctx> {
     #[inline]
     pub fn is_usable(&self) -> bool {
         self.is_usable
+    }
+
+    pub_if_unstable_frame_deps! {
+        /// Returns which frames this one depends on, and which later frames
+        /// may depend on.
+        ///
+        /// Unlike [`VideoFrameEnd::is_usable`], these describe the frame
+        /// apart from what has been lost, so a sender can decide what's
+        /// decodable at each destination it serves; see
+        /// [`super::DecodeTracker`] and [`super::CatchupIndex`].
+        #[inline]
+        pub fn deps(&self) -> &super::deps::FrameDeps {
+            &self.deps
+        }
     }
 
     /// Returns true if this frame set new video parameters.

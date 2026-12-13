@@ -35,6 +35,14 @@ unstable-sans-io = []
 # may change in any release, without regard to semver.
 unstable-codec-analyzer = []
 
+# Exposes frame dependencies (`codec::FrameDeps`, via
+# `codec::VideoFrameEnd::deps`) and the sans-I/O helpers built on them
+# (`codec::DecodeTracker`, `codec::CatchupIndex`), for senders that decide per
+# destination what's decodable and how to catch a destination up from a buffer
+# of recent frames. They're experimental: they may change in any release,
+# without regard to semver.
+unstable-frame-deps = []
+
 # Exposes the send side: packetizers (`codec::VideoPacketizer` and friends),
 # `rtp::Sender`, and the client's ONVIF backchannel
 # (`client::SessionOptions::backchannel`). These are for a server responding
@@ -91,6 +99,7 @@ futures = "0.3.14"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 pretty_assertions = "1.4.1"
 tokio = { version = "1.5.0", features = ["io-util", "macros", "rt-multi-thread", "test-util"] }
+proptest = { version = "1.5", default-features = false, features = ["std"] }
 
 [profile.bench]
 debug = true

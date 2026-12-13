@@ -17,6 +17,7 @@
         feature = "tokio",
         feature = "unstable-codec-analyzer",
         feature = "unstable-extensions",
+        feature = "unstable-frame-deps",
         feature = "unstable-sans-io",
         feature = "unstable-server"
     )),
@@ -38,6 +39,22 @@ macro_rules! pub_if_unstable_extensions {
         pub $($rest)*
 
         #[cfg(not(feature = "unstable-extensions"))]
+        #[allow(dead_code, unused_imports)]
+        $(#[$m])*
+        pub(crate) $($rest)*
+    };
+}
+
+/// Declares an item `pub` with the `unstable-frame-deps` feature, or
+/// `pub(crate)` without it.
+macro_rules! pub_if_unstable_frame_deps {
+    ($(#[$m:meta])* pub $($rest:tt)*) => {
+        #[cfg(feature = "unstable-frame-deps")]
+        #[cfg_attr(docsrs, doc(cfg(feature = "unstable-frame-deps")))]
+        $(#[$m])*
+        pub $($rest)*
+
+        #[cfg(not(feature = "unstable-frame-deps"))]
         #[allow(dead_code, unused_imports)]
         $(#[$m])*
         pub(crate) $($rest)*

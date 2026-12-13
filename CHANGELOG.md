@@ -28,6 +28,15 @@
     leading picture detection. NAL units may be supplied whole (`push_nal`)
     or in fragments as they arrive (`start_nal`, `extend_nal`, `finish_nal`),
     so large slices can be passed on with low latency.
+*   `unstable-frame-deps`: describe which frames each video frame depends on,
+    for senders that decide per destination what's decodable.
+    `VideoFrameStart::deps` and `VideoFrameEnd::deps` return
+    `codec::FrameDeps`: references read from the bitstream for H.265, and
+    otherwise a chain from the last random access point.
+    `codec::DecodeTracker` models a destination's decoder. `codec::CatchupIndex`
+    and `codec::Catchup` choose which recent frames to keep, and which to send
+    a destination that joins or falls behind. `with_first_seq` on depacketizers
+    and analyzers lets a replacement continue its predecessor's numbering.
 *   add `AudioParameters::from_aac_config`, for transports which carry a raw
     AAC `AudioSpecificConfig` (such as FLV).
 *   `unstable-send`: add `codec::AudioPacketizer`, the audio counterpart of

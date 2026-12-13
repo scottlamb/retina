@@ -954,6 +954,12 @@ pub(crate) struct SliceRefs {
     long_term: [LongTermRef; MAX_LONG_TERM_REF_PICS],
 }
 
+impl SliceRefs {
+    pub(crate) fn long_term(&self) -> &[LongTermRef] {
+        &self.long_term[..to_usize(self.num_long_term)]
+    }
+}
+
 /// An error parsing a slice segment header.
 #[derive(Debug)]
 pub(crate) enum SliceError {
@@ -1070,6 +1076,11 @@ impl SliceParams {
             output_flag_present_flag: pps.output_flag_present_flag,
             num_extra_slice_header_bits: pps.num_extra_slice_header_bits,
         }
+    }
+
+    /// Returns `MaxPicOrderCntLsb`.
+    pub(crate) fn max_pic_order_cnt_lsb(&self) -> u32 {
+        1 << self.log2_max_pic_order_cnt_lsb
     }
 
     /// Parses the rest of a first slice segment header, after
@@ -1393,6 +1404,15 @@ impl ShortTermRefPicSet {
         let (s0, s1) = self.delta_poc.split_at(to_usize(self.num_negative_pics));
         let s1 = &s1[0..to_usize(self.num_positive_pics)];
         (s0, s1)
+    }
+
+    /// Returns each entry's `(DeltaPoc, UsedByCurrPic)`, S0 then S1.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (i32, bool)> + '_ {
+        let n = to_usize(self.num_negative_pics + self.num_positive_pics);
+        self.delta_poc[..n]
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| (d, self.used & (1 << i) != 0))
     }
 
     #[cfg(test)]

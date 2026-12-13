@@ -331,6 +331,25 @@ impl<Ctx: Clone> Analyzer<Ctx> {
         let p = InternalParameters::from_sets(parameters.parameter_sets(), false)?;
         Ok(Self::with_internal_parameters(Some(p)))
     }
+
+    pub_if_unstable_frame_deps! {
+        /// Numbers frames' [`crate::codec::deps::FrameDeps::seq`] from
+        /// `first_seq`, as
+        /// [`crate::codec::VideoDepacketizer::with_first_seq`] does.
+        ///
+        /// # Panics
+        ///
+        /// If `first_seq` is 0, which means unset.
+        #[must_use]
+        pub fn with_first_seq(mut self, first_seq: u64) -> Self {
+            self.set_first_seq(first_seq);
+            self
+        }
+    }
+
+    pub(crate) fn set_first_seq(&mut self, first_seq: u64) {
+        self.decodability.set_first_seq(first_seq);
+    }
 }
 
 impl<Ctx: Clone> NalAnalyzer<Ctx> for Analyzer<Ctx> {
@@ -847,6 +866,9 @@ impl<Ctx: Clone> Analyzer<Ctx> {
                 missing_prefix,
                 is_rasl,
                 breaks_link: au.meta.broken_link,
+                temporal_id: 0,
+                pic_refs: None,
+                deps: Default::default(),
                 timestamp: au.timestamp,
                 ctx: &au.start_ctx,
                 extensions: au.extensions,
@@ -869,6 +891,9 @@ impl<Ctx: Clone> Analyzer<Ctx> {
             missing_prefix,
             is_rasl,
             breaks_link: au.meta.broken_link,
+            temporal_id: 0,
+            pic_refs: None,
+            deps: Default::default(),
             timestamp: au.timestamp,
             start_ctx: &au.start_ctx,
             extensions: au.extensions,
@@ -1341,6 +1366,9 @@ impl AuView<'_> {
                 missing_prefix: au.after_loss && au.meta.first_vcl_starts_picture != Some(true),
                 is_rasl,
                 breaks_link: au.meta.broken_link,
+                temporal_id: 0,
+                pic_refs: None,
+                deps: Default::default(),
                 timestamp: au.timestamp,
                 ctx: &au.start_ctx,
                 extensions: au.extensions,

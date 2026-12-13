@@ -145,6 +145,7 @@ impl<'a> Iterator for FmtpParser<'a> {
 }
 
 pub mod aac;
+pub(crate) mod deps;
 mod error;
 pub(crate) mod events;
 pub(crate) mod g723;
@@ -168,6 +169,9 @@ pub(crate) mod simple_audio;
 #[cfg(test)]
 mod testutil;
 
+#[cfg(feature = "unstable-frame-deps")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-frame-deps")))]
+pub use deps::{Catchup, CatchupIndex, DecodeTracker, FrameDeps};
 pub use error::{Error, ErrorKind};
 pub(crate) use events::FrameBody;
 pub use events::{
@@ -947,8 +951,9 @@ pub struct VideoDepacketizer<Ctx> {
     inner: VideoInner<Ctx>,
     filter: PayloadTypeFilter,
 
-    /// For JPEG; the H.264 and H.265 analyzers track their own.
-    decodability: DecodabilityState,
+    /// For JPEG; the H.264 and H.265 analyzers track their own. Boxed as
+    /// it's large and most video streams don't use it.
+    decodability: Box<DecodabilityState>,
 }
 
 /// State for [`DecodabilityTracker`], kept between calls.
@@ -956,9 +961,18 @@ pub struct VideoDepacketizer<Ctx> {
 pub(crate) struct DecodabilityState {
     current: Decodability,
 
+    deps: deps::DepsState,
+
     /// The decodability state before the in-progress frame, if any, so that
     /// `frame_end` can redo `frame_start`'s update with authoritative values.
     before_frame: Option<Decodability>,
+}
+
+impl DecodabilityState {
+    /// See [`VideoDepacketizer::with_first_seq`].
+    pub(crate) fn set_first_seq(&mut self, first_seq: u64) {
+        self.deps = deps::DepsState::with_first_seq(first_seq);
+    }
 }
 
 impl Default for DecodabilityState {
@@ -968,6 +982,7 @@ impl Default for DecodabilityState {
                 tainted: true,
                 rasl_decodable: false,
             },
+            deps: deps::DepsState::default(),
             before_frame: None,
         }
     }
@@ -1022,6 +1037,15 @@ impl<Ctx, H: VideoHandler<Ctx> + ?Sized> VideoHandler<Ctx> for DecodabilityTrack
             frame_start.breaks_link,
             frame_start.missing_prefix,
         );
+        frame_start.deps = self.state.deps.start(&deps::FrameFacts {
+            is_random_access_point: frame_start.is_random_access_point,
+            is_disposable: frame_start.is_disposable,
+            is_rasl: frame_start.is_rasl,
+            breaks_link: frame_start.breaks_link,
+            missing_prefix: frame_start.missing_prefix,
+            temporal_id: frame_start.temporal_id,
+            pic_refs: frame_start.pic_refs,
+        });
         self.inner.frame_start(frame_start)
     }
 
@@ -1040,6 +1064,15 @@ impl<Ctx, H: VideoHandler<Ctx> + ?Sized> VideoHandler<Ctx> for DecodabilityTrack
             frame_end.breaks_link,
             frame_end.missing_prefix,
         );
+        frame_end.deps = self.state.deps.end(&deps::FrameFacts {
+            is_random_access_point: frame_end.is_random_access_point,
+            is_disposable: frame_end.is_disposable,
+            is_rasl: frame_end.is_rasl,
+            breaks_link: frame_end.breaks_link,
+            missing_prefix: frame_end.missing_prefix,
+            temporal_id: frame_end.temporal_id,
+            pic_refs: frame_end.pic_refs,
+        });
         self.inner.frame_end(frame_end)
     }
 
@@ -1047,6 +1080,7 @@ impl<Ctx, H: VideoHandler<Ctx> + ?Sized> VideoHandler<Ctx> for DecodabilityTrack
         // Loss within a frame abandons it.
         self.state.before_frame = None;
         self.state.current.tainted = true;
+        self.state.deps.loss();
         self.inner.loss(loss)
     }
 }
@@ -1116,7 +1150,7 @@ impl<Ctx: Clone> VideoDepacketizer<Ctx> {
         Ok(Self {
             inner,
             filter: PayloadTypeFilter::default(),
-            decodability: DecodabilityState::default(),
+            decodability: Box::default(),
         })
     }
 
@@ -1134,6 +1168,40 @@ impl<Ctx: Clone> VideoDepacketizer<Ctx> {
     pub fn with_payload_type(mut self, payload_type: u8) -> Self {
         self.filter.payload_type = Some(payload_type);
         self
+    }
+
+    pub_if_unstable_frame_deps! {
+        /// Numbers frames' [`deps::FrameDeps::seq`] from `first_seq`, rather
+        /// than from the default of 1.
+        ///
+        /// `first_seq` is the lowest seq the depacketizer assigns: its
+        /// initial loss placeholder, which frames before the first random
+        /// access point reference. Frames are numbered after it.
+        ///
+        /// Use this when the depacketizer replaces another, as when
+        /// reconnecting, so that frames from both share one numbering. Pass
+        /// one more than the highest seq the application saw from the
+        /// previous depacketizer. Then the new frames can't seem to
+        /// reference the old ones, and a [`deps::DecodeTracker`] or
+        /// [`deps::CatchupIndex`] can follow the switch with no reset. Frames
+        /// before the new depacketizer's first random access point are
+        /// undecodable, as they should be.
+        ///
+        /// # Panics
+        ///
+        /// If `first_seq` is 0, which means unset.
+        #[must_use]
+        pub fn with_first_seq(mut self, first_seq: u64) -> Self {
+            match &mut self.inner {
+                #[cfg(feature = "h264")]
+                VideoInner::H264(d) => d.set_first_seq(first_seq),
+                #[cfg(feature = "h265")]
+                VideoInner::H265(d) => d.set_first_seq(first_seq),
+                VideoInner::Jpeg(_) => {}
+            }
+            self.decodability.set_first_seq(first_seq);
+            self
+        }
     }
 
     #[doc(hidden)]
@@ -2756,5 +2824,63 @@ mod tests {
                 .as_slice(),
             &[("a", "b"), ("cd", ""), ("e", "f==")]
         );
+    }
+
+    /// Checks that `VideoFrameEnd::is_usable` agrees with tier 0
+    /// `FrameDeps` checked by a `DecodeTracker` that's delivered every frame,
+    /// over random sequences of frames and losses.
+    #[test]
+    fn is_usable_matches_tracker() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..2000 {
+            let mut old = DecodabilityState::default().current;
+            let mut deps = deps::DepsState::default();
+            let mut tracker = deps::DecodeTracker::default();
+            let mut history = Vec::new();
+            let mut leading = false; // RASL pictures may follow.
+
+            // A frame may be missing its start only after reported loss, or
+            // at the stream's start (when the depacketizer joined mid-NAL).
+            let mut after_loss = true;
+            for _ in 0..40 {
+                if rand(20) == 0 {
+                    history.push("loss".to_owned());
+                    old.tainted = true;
+                    deps.loss();
+                    after_loss = true;
+                    continue;
+                }
+                let rap = rand(8) == 0;
+                let rasl = !rap && leading && rand(2) == 0;
+                let breaks_link = rap && rand(2) == 0;
+                let disposable = !rap && rand(3) == 0;
+                let missing_prefix = std::mem::take(&mut after_loss) && rand(3) == 0;
+                leading = rap || (leading && rasl);
+                let want = old.update(rap, rasl, breaks_link, missing_prefix);
+                let d = deps.end(&deps::FrameFacts {
+                    is_random_access_point: rap,
+                    is_disposable: disposable,
+                    is_rasl: rasl,
+                    breaks_link,
+                    missing_prefix,
+                    temporal_id: 0,
+                    pic_refs: None,
+                });
+                let got = tracker.can_use(&d);
+                history.push(format!(
+                    "rap={rap} rasl={rasl} breaks_link={breaks_link} disp={disposable} \
+                     missing_prefix={missing_prefix} \
+                     is_usable={want} tracker={got} {d:?}"
+                ));
+                assert_eq!(want, got, "{history:#?}");
+                tracker.delivered(&d);
+            }
+        }
     }
 }
