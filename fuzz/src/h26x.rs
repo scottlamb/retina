@@ -137,12 +137,9 @@ impl Payload<'_> {
     }
 }
 
-/// Runs the given packets through a depacketizer for `codec`, checking invariants throughout.
-/// Runs an accumulating and a streaming depacketizer side by side on `pkts`,
-/// checking that they produce identical events.
-pub fn run(codec: Codec, pkts: Vec<Pkt<'_>>) -> Corpus {
-    crate::init_logging();
-    let (encoding, params) = match codec {
+/// Returns the encoding name and a `fmtp` with valid parameter sets for `codec`.
+pub fn default_fmtp(codec: Codec) -> (&'static str, &'static str) {
+    match codec {
         Codec::H264 => (
             "h264",
             "packetization-mode=1;profile-level-id=64001E;sprop-parameter-sets=Z2QAHqwsaoLA9puCgIKgAAADACAAAAMD0IAA,aO4xshsA",
@@ -151,7 +148,15 @@ pub fn run(codec: Codec, pkts: Vec<Pkt<'_>>) -> Corpus {
             "h265",
             "profile-id=1;sprop-sps=QgEBAWAAAAMAsAAAAwAAAwBaoAWCAeFja5JFL83BQYFBAAADAAEAAAMADKE=;sprop-pps=RAHA8saNA7NA;sprop-vps=QAEMAf//AWAAAAMAsAAAAwAAAwBarAwAAAMABAAAAwAyqA==",
         ),
-    };
+    }
+}
+
+/// Runs the given packets through a depacketizer for `codec`, checking invariants throughout.
+/// Runs an accumulating and a streaming depacketizer side by side on `pkts`,
+/// checking that they produce identical events.
+pub fn run(codec: Codec, pkts: Vec<Pkt<'_>>) -> Corpus {
+    crate::init_logging();
+    let (encoding, params) = default_fmtp(codec);
     if matches!(codec, Codec::H264) && pkts.first().is_none_or(|p| p.ts_change) {
         return Corpus::Reject;
     }

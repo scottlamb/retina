@@ -18,10 +18,21 @@ pretty-hex = "0.4.0"
 memchr = "2.7.4"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
+url = "2.2.1"
 
 [dependencies.retina]
 path = ".."
-features = ["h264", "h265", "unstable-send"]
+features = [
+    "h264",
+    "h265",
+    "unstable-codec-analyzer",
+    "unstable-extensions",
+    "unstable-frame-deps",
+    "unstable-rtp-receive",
+    "unstable-sans-io",
+    "unstable-send",
+    "unstable-server",
+]
 
 [[bin]]
 name = "depacketize_h264"
@@ -62,5 +73,59 @@ doc = false
 [[bin]]
 name = "roundtrip_rtsp_message"
 path = "fuzz_targets/roundtrip_rtsp_message.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "analyze_h264"
+path = "fuzz_targets/analyze_h264.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "analyze_h265"
+path = "fuzz_targets/analyze_h265.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "client_session"
+path = "fuzz_targets/client_session.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "depacketize_audio"
+path = "fuzz_targets/depacketize_audio.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "depacketize_onvif"
+path = "fuzz_targets/depacketize_onvif.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rtcp"
+path = "fuzz_targets/rtcp.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rtp_receiver"
+path = "fuzz_targets/rtp_receiver.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "server_connection"
+path = "fuzz_targets/server_connection.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "frame_deps"
+path = "fuzz_targets/frame_deps.rs"
 test = false
 doc = false

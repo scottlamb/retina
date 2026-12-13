@@ -5,6 +5,7 @@ name: Fuzz
 # git). Targets that take raw bytes are also seeded from the main crate's
 # testdata. (The H.26x depacketizer targets decode their input into typed
 # packets; see `fuzz/src/h26x.rs`.)
+# The limits are those of `fuzz/fuzz.sh`, which explains them.
 # Crashes are uploaded as workflow artifacts and also added to the cached
 # corpus, so later runs on the same branch keep failing until the bug is fixed.
 # Once fixed, add the input as a unit test in the main crate so it's checked on
@@ -36,14 +37,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - target: analyze_h264
+          - target: analyze_h265
+          - target: client_session
+          - target: depacketize_audio
+          - target: depacketize_onvif
           - target: depacketize_h264
           - target: depacketize_h265
           - target: depacketize_jpeg
+          - target: frame_deps
           - target: h265_nal
           - target: roundtrip_h264
           - target: roundtrip_h265
           - target: roundtrip_rtsp_message
             seeds: ../src/rtsp/testdata ../src/client/testdata
+          - target: rtcp
+          - target: rtp_receiver
+          - target: server_connection
     env:
       SECONDS_PER_TARGET: ${{ inputs.seconds || (github.event_name == 'schedule' && 1800 || 120) }}
     steps:
@@ -76,7 +86,8 @@ jobs:
         run: |
           mkdir -p corpus/${{ matrix.target }}
           cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} corpus/${{ matrix.target }} ${{ matrix.seeds }} -- \
-            -max_total_time=$SECONDS_PER_TARGET -timeout=10 -print_final_stats=1
+            -max_total_time=$SECONDS_PER_TARGET -timeout=10 -malloc_limit_mb=64 -rss_limit_mb=2048 \
+            -print_final_stats=1
       - name: Minimize corpus
         if: github.event_name == 'schedule'
         working-directory: fuzz

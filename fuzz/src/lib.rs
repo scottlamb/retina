@@ -45,7 +45,8 @@ pub enum Event {
 
 /// A [`VideoHandler`] which checks event consistency and records events.
 ///
-/// Uses a packet index as context, to exercise a non-`PacketContext` `Ctx`.
+/// Generic over the context type; most targets use a packet index, to exercise
+/// a non-`PacketContext` `Ctx`.
 pub struct CheckingHandler {
     pub accumulate: Accumulate,
 
@@ -57,6 +58,7 @@ pub struct CheckingHandler {
     /// Frames from `complete_frame` in `FrameFormat::MP4`, if accumulating.
     pub frames: Vec<Vec<u8>>,
 
+    deps: Box<deps::DepsChecker>,
     in_frame: bool,
     streamed: Vec<u8>,
     unit_start: Option<usize>,
@@ -69,6 +71,7 @@ impl CheckingHandler {
             compare_streamed,
             events: Vec::new(),
             frames: Vec::new(),
+            deps: Default::default(),
             in_frame: false,
             streamed: Vec::new(),
             unit_start: None,
@@ -76,10 +79,11 @@ impl CheckingHandler {
     }
 }
 
-impl VideoHandler<u64> for CheckingHandler {
-    fn frame_start(&mut self, _frame_start: &mut VideoFrameStart<'_, u64>) -> Accumulate {
+impl<Ctx> VideoHandler<Ctx> for CheckingHandler {
+    fn frame_start(&mut self, frame_start: &mut VideoFrameStart<'_, Ctx>) -> Accumulate {
         assert!(!self.in_frame, "frame_start without frame_end or loss");
         self.in_frame = true;
+        self.deps.frame_start(frame_start.deps());
         self.streamed.clear();
         self.unit_start = None;
         self.accumulate
@@ -110,10 +114,11 @@ impl VideoHandler<u64> for CheckingHandler {
         }
     }
 
-    fn frame_end(&mut self, frame_end: &mut VideoFrameEnd<'_, u64>) {
+    fn frame_end(&mut self, frame_end: &mut VideoFrameEnd<'_, Ctx>) {
         assert!(self.in_frame, "frame_end without frame_start");
         assert!(self.unit_start.is_none(), "frame ended mid-unit");
         self.in_frame = false;
+        self.deps.frame_end(frame_end.deps(), self.streamed.len());
         let mut visited = Vec::new();
         let visited_ok =
             frame_end.visit_frame_data(FrameFormat::MP4, &mut |c| visited.extend_from_slice(c));
@@ -135,8 +140,9 @@ impl VideoHandler<u64> for CheckingHandler {
         });
     }
 
-    fn loss(&mut self, loss: &Loss<'_, u64>) {
+    fn loss(&mut self, loss: &Loss<'_, Ctx>) {
         self.in_frame = false;
+        self.deps.loss();
         self.unit_start = None;
         self.events.push(Event::Loss(loss.reason().clone()));
     }
@@ -160,4 +166,11 @@ pub fn push(
     }
 }
 
+pub mod analyzer;
+pub mod client;
+pub mod cursor;
+pub mod deps;
+pub mod frame_deps;
 pub mod h26x;
+pub mod media;
+pub mod server;

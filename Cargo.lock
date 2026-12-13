@@ -2509,6 +2509,7 @@ dependencies = [
  "retina",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
