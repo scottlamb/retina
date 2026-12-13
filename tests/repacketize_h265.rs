@@ -69,14 +69,21 @@ fn generated_frames() -> Vec<Frame> {
                     // * IDR: 1 (first_slice_segment_in_pic_flag),
                     //   0 (no_output_of_prior_pics_flag), ue(0) (PPS), ue(2)
                     //   (I slice).
-                    // * TRAIL: 1, ue(0), ue(2), 16 POC LSB bits, 0 (explicit
-                    //   short-term RPS), ue(0), ue(0) (empty), ue(0) (no
-                    //   long-term pictures).
+                    // * TRAIL: 1, ue(0), ue(2), 16 POC LSB bits (the
+                    //   position in the GOP), 0 (explicit short-term RPS),
+                    //   ue(1) (one negative picture), ue(0) (no positive),
+                    //   ue(0) (delta POC -1), 1 (used by the current
+                    //   picture), ue(0) (no long-term pictures). So each
+                    //   references the previous picture.
                     if is_random_access_point {
                         nal[2] = 0xac | (nal[2] & 0x03);
                     } else {
-                        nal[2..5].copy_from_slice(&[0xd8, 0x00, 0x03]);
-                        nal[5] |= 0x80;
+                        let poc = i % 10;
+                        #[allow(clippy::unusual_byte_groupings)] // grouped by field.
+                        let bits: u32 = (0b1_1_011 << 24) | (poc << 8) | 0b0_010_1_1_1_1;
+                        let bytes = (bits << 3).to_be_bytes();
+                        nal[2..5].copy_from_slice(&bytes[..3]);
+                        nal[5] = bytes[3] | (nal[5] & 0x07);
                     }
                 } else {
                     nal[2] &= 0x7f; // not `first_slice_segment_in_pic_flag`.

@@ -10,7 +10,7 @@ anyhow = "1.0.41"
 futures = "0.3.14"
 clap = { version = "4.1.4", features = ["derive"] }
 rand = "0.8.3"
-retina = { path = "../../", features = ["unstable-server"] }
+retina = { path = "../../", features = ["unstable-frame-deps", "unstable-server"] }
 tokio = { version = "1.13.0", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }

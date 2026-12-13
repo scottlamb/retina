@@ -196,9 +196,17 @@ pub(crate) struct Packetizer<C: Codec> {
     /// True if the rest of the current frame is being dropped due to congestion.
     dropping_frame: bool,
 
-    /// True if frames are being dropped until the next random access point,
-    /// because a frame others may depend on was dropped or data was lost.
+    /// True if frames without deps are being dropped until the next random
+    /// access point, because a frame others may depend on was dropped or
+    /// data was lost. Frames with deps use `tracker` instead.
     awaiting_rap: bool,
+
+    /// True if all frames are being dropped until the next random access
+    /// point, because parameters changed mid-GOP.
+    awaiting_rap_for_parameters: bool,
+
+    /// The receiver's decoder, as frames with deps describe it.
+    tracker: crate::codec::deps::DecodeTracker,
 }
 
 #[derive(Debug)]
@@ -272,11 +280,17 @@ impl<C: Codec> Packetizer<C> {
             seen_misuse: false,
             dropping_frame: false,
             awaiting_rap: false,
+            awaiting_rap_for_parameters: false,
+            tracker: Default::default(),
         })
     }
 
     pub(crate) fn parameters(&self) -> &VideoParameters {
         &self.parameters
+    }
+
+    pub(crate) fn decode_tracker(&self) -> &crate::codec::deps::DecodeTracker {
+        &self.tracker
     }
 
     pub(crate) fn payload_format(&self) -> PayloadFormat {
@@ -315,12 +329,26 @@ impl<C: Codec> Packetizer<C> {
         self.frame_vcl_hdr = None;
         self.frame_vcl_ended = false;
         self.late_sets_delivered = false;
-        if (self.awaiting_rap && !frame.is_random_access_point) || sink.congested() {
+        if let Some(d) = &frame.deps
+            && self.tracker.last_delivered().is_some_and(|l| d.seq() <= l)
+        {
+            // The numbering restarted: a new depacketizer without
+            // `with_first_seq`. The receiver's references can't be matched
+            // to the new numbering, so start over, as for a new receiver.
+            tracing::debug!("frame deps numbering restarted at {}", d.seq());
+            self.tracker = Default::default();
+        }
+        let undecodable = match &frame.deps {
+            Some(d) => !self.tracker.can_use(d),
+            None => self.awaiting_rap && !frame.is_random_access_point,
+        } || (self.awaiting_rap_for_parameters && !frame.is_random_access_point);
+        if undecodable || sink.congested() {
             tracing::trace!("dropping frame {frame:?}");
             self.drop_rest_of_frame();
             return;
         }
         self.awaiting_rap = false;
+        self.awaiting_rap_for_parameters = false;
         self.insertion_pending = true;
     }
 
@@ -373,7 +401,7 @@ impl<C: Codec> Packetizer<C> {
             self.held_kind = HeldKind::None;
         }
         self.drop_rest_of_frame();
-        self.awaiting_rap = true;
+        self.awaiting_rap_for_parameters = true;
     }
 
     /// At a random access point not being dropped, applies the parameter sets
@@ -835,8 +863,10 @@ impl<C: Codec> Packetizer<C> {
         self.drop_rest_of_frame();
     }
 
-    /// Drops the rest of the current frame, and (unless it's disposable)
-    /// following frames until the next random access point.
+    /// Drops the rest of the current frame. Unless it's disposable, later
+    /// frames which depend on it are dropped too: those `tracker` says
+    /// are undecodable without it, or (without deps) those until the next
+    /// random access point.
     fn drop_rest_of_frame(&mut self) {
         let frame = self
             .frame
@@ -994,7 +1024,11 @@ impl<C: Codec> Packetizer<C> {
         }
         self.late_sets_delivered = false;
         self.discarding_unit = false;
-        self.dropping_frame = false;
+        if !std::mem::take(&mut self.dropping_frame)
+            && let Some(deps) = self.frame.as_ref().and_then(|f| f.deps.as_ref())
+        {
+            self.tracker.delivered(deps);
+        }
         if self.held_kind != HeldKind::None {
             self.flush_held(true, sink);
         } else if self.flushed {
@@ -1050,6 +1084,7 @@ impl<C: Codec> Packetizer<C> {
         // The lost data may have been depended on, so frames before the next
         // random access point may be undecodable.
         self.awaiting_rap = true;
+        self.tracker.forget_references();
         self.held.clear();
         self.held_kind = HeldKind::None;
         self.flushed = false;

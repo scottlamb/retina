@@ -37,6 +37,10 @@
     and `codec::Catchup` choose which recent frames to keep, and which to send
     a destination that joins or falls behind. `with_first_seq` on depacketizers
     and analyzers lets a replacement continue its predecessor's numbering.
+    With `unstable-send`, `VideoPacketizer` uses dependencies supplied via
+    `VideoFrameInfo::with_deps`: after dropping frames for congestion, it
+    resumes at the first frame that doesn't depend on them, rather than at the
+    next random access point.
 *   add `AudioParameters::from_aac_config`, for transports which carry a raw
     AAC `AudioSpecificConfig` (such as FLV).
 *   `unstable-send`: add `codec::AudioPacketizer`, the audio counterpart of

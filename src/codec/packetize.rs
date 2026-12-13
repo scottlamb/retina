@@ -63,6 +63,7 @@ pub struct VideoFrameInfo {
     pub(crate) is_random_access_point: bool,
     pub(crate) is_disposable: bool,
     pub(crate) extensions: crate::rtp::Extensions,
+    pub(crate) deps: Option<super::deps::FrameDeps>,
 }
 
 impl VideoFrameInfo {
@@ -75,6 +76,41 @@ impl VideoFrameInfo {
             is_random_access_point: false,
             is_disposable: false,
             extensions: crate::rtp::Extensions::default(),
+            deps: None,
+        }
+    }
+
+    pub_if_unstable_frame_deps! {
+        /// Sets the frame's dependencies, as from [`VideoFrameStart::deps`] or
+        /// [`crate::codec::VideoFrameEnd::deps`].
+        ///
+        /// With them, the packetizer decides which frames to drop with a
+        /// [`super::DecodeTracker`] rather than waiting for a random access
+        /// point after each loss; see "Throttling" on [`VideoPacketizer`].
+        /// It also sends nothing before the first random access point.
+        ///
+        /// Converting a [`VideoFrameStart`] doesn't set them; use
+        /// `VideoFrameInfo::from(&*fs).with_deps(*fs.deps())`.
+        ///
+        /// A packetizer's frames should share one numbering. When frames
+        /// switch to a new depacketizer, create it with
+        /// [`crate::codec::VideoDepacketizer::with_first_seq`]. If the
+        /// numbering goes backward instead, the packetizer starts over as
+        /// for a new receiver, sending nothing until a random access point.
+        #[inline]
+        pub fn with_deps(self, deps: super::deps::FrameDeps) -> Self {
+            Self {
+                deps: Some(deps),
+                ..self
+            }
+        }
+    }
+
+    pub_if_unstable_frame_deps! {
+        /// Returns the frame's dependencies, if set.
+        #[inline]
+        pub fn deps(&self) -> Option<&super::deps::FrameDeps> {
+            self.deps.as_ref()
         }
     }
 
@@ -139,6 +175,7 @@ impl<Ctx> From<&VideoFrameStart<'_, Ctx>> for VideoFrameInfo {
             is_random_access_point: frame_start.is_random_access_point(),
             is_disposable: frame_start.is_disposable(),
             extensions: *frame_start.extensions(),
+            deps: None,
         }
     }
 }
@@ -489,12 +526,23 @@ impl<'a> Payload<'a> {
 ///     ends the frame, and the rest of the frame is dropped. (A unit whose data
 ///     has all been supplied is completed rather than truncated.)
 /// *   After dropping all or part of a frame which isn't disposable, it drops
-///     every frame until the next random access point, since they'd be
-///     undecodable anyway.
+///     the frames that would be undecodable without it.
 ///
 /// Receivers thus see at most one damaged frame per congestion episode, and
 /// no sequence number gaps. Retina's own depacketizer reports the damaged
 /// frame as [`crate::codec::LossReason::Corrupt`].
+///
+/// Which frames are undecodable depends on what the packetizer knows of
+/// their dependencies. If the caller supplies them (see
+/// `VideoFrameInfo::with_deps`, with the `unstable-frame-deps` feature), the
+/// packetizer keeps a `DecodeTracker` of what the receiver's decoder holds,
+/// and drops each frame that tracker says is undecodable. Then it resumes at the first frame that references only
+/// frames the receiver holds, which may come before the next random access
+/// point, and it skips an open GOP's leading pictures that reference the
+/// previous GOP. A new packetizer's tracker holds nothing, so it starts at a
+/// random access point, unless the caller brings it up to date by sending
+/// a `CatchupIndex` plan. Otherwise, the packetizer drops every frame until
+/// the next random access point.
 #[derive(Debug)]
 pub struct VideoPacketizer(VideoPacketizerInner);
 
@@ -706,18 +754,38 @@ impl VideoPacketizer {
         }
     }
 
-    /// Notes that the input lost data.
+    /// Notes that the input lost data, or that the sink failed to deliver
+    /// some of the payloads it was given.
     ///
     /// Abandons any frame in progress (payloads already delivered stay
     /// delivered) and calls [`PayloadSink::discontinuity`]. As the lost data
     /// may have been depended on, drops frames until the next random access
-    /// point.
+    /// point. (With frame dependencies, the packetizer's `DecodeTracker`
+    /// forgets its references but keeps its position; see
+    /// `DecodeTracker::forget_references`.)
     pub fn discontinuity(&mut self, sink: &mut impl PayloadSink) {
         match self.0 {
             #[cfg(feature = "h264")]
             VideoPacketizerInner::H264(ref mut p) => p.discontinuity(sink),
             #[cfg(feature = "h265")]
             VideoPacketizerInner::H265(ref mut p) => p.discontinuity(sink),
+        }
+    }
+
+    pub_if_unstable_frame_deps! {
+        /// Returns the packetizer's model of the receiver's decoder, as
+        /// updated by frames carrying dependencies.
+        ///
+        /// Pass it to [`super::CatchupIndex::plan`] to bring a receiver up
+        /// to date, then send the plan's frames via
+        /// [`VideoPacketizer::push_frame`] with their deps.
+        pub fn decode_tracker(&self) -> &super::deps::DecodeTracker {
+            match self.0 {
+                #[cfg(feature = "h264")]
+                VideoPacketizerInner::H264(ref p) => p.decode_tracker(),
+                #[cfg(feature = "h265")]
+                VideoPacketizerInner::H265(ref p) => p.decode_tracker(),
+            }
         }
     }
 }

@@ -631,3 +631,51 @@ fn extensions_round_trip() {
     assert!(saw_full_first, "some first packet should fill the limit");
     assert_eq!(check.frames, reference_frames().len());
 }
+
+/// Repacketizes frames without their dependencies, whatever the features.
+struct WithoutDeps<'a>(Repacketize<'a, Recorder<'a>>);
+
+impl VideoHandler<()> for WithoutDeps<'_> {
+    fn frame_start(&mut self, fs: &mut VideoFrameStart<'_, ()>) -> Accumulate {
+        self.0
+            .packetizer
+            .start_frame((&*fs).into(), &mut self.0.sink);
+        Accumulate::No
+    }
+
+    fn data(&mut self, data: &VideoData<'_>) {
+        VideoHandler::<()>::data(&mut self.0, data);
+    }
+
+    fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, ()>) {
+        self.0.frame_end(fe);
+    }
+}
+
+/// Converting a frame's metadata doesn't set its dependencies, so by default
+/// the packetizer passes on frames that precede any random access point. A
+/// stream with gradual decoding refresh may have none.
+#[test]
+fn no_random_access_point() {
+    let mut d = VideoDepacketizer::new(
+        &retina::codec::PayloadFormat::new("video", "h264", 90_000).with_fmtp(BUNNY_FMTP),
+    )
+    .unwrap();
+    let mut p =
+        VideoPacketizer::new(d.parameters().unwrap(), VideoPacketizerOptions::default()).unwrap();
+    let mut sender = Sender::new(96, SenderOptions::default());
+    let mut out = Vec::new();
+    let mut f = Feeder::new();
+    for i in 0..10 {
+        f.push(
+            &rtp(i, u32::from(i) * 3000, true, b"\x41\x88 p slice"),
+            &mut d,
+            &mut WithoutDeps(Repacketize {
+                packetizer: &mut p,
+                sink: Recorder::new(&mut sender, &mut out),
+            }),
+        );
+    }
+    assert_eq!(out.len(), 10);
+    assert!(out.iter().all(|p| !p.random_access_point));
+}

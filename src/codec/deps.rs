@@ -168,6 +168,31 @@ impl FrameDeps {
         self.is_disposable
     }
 
+    /// Builds deps from explicit references and reference set, for tests.
+    #[cfg(all(test, feature = "h264", feature = "unstable-send"))]
+    pub(crate) fn for_test(
+        seq: u64,
+        rap_seq: u64,
+        refs: &[u64],
+        live: &[u64],
+        is_disposable: bool,
+    ) -> Self {
+        let mut d = Self {
+            seq,
+            rap_seq,
+            is_random_access_point: seq == rap_seq,
+            is_disposable,
+            ..Default::default()
+        };
+        for &r in refs {
+            assert!(d.refs.insert(seq, r));
+        }
+        for &l in live {
+            assert!(d.live.insert(seq, l));
+        }
+        d
+    }
+
     /// Returns true if this frame references frames before its random
     /// access point: an open GOP's RASL picture, or a frame preceding the
     /// first random access point.
@@ -432,8 +457,12 @@ struct Entry {
 /// undecodable, as above.
 ///
 /// Whatever drops packets keeps the tracker, so the tracker records only
-/// what went out. With one shared packetizer, each destination's forwarder
-/// keeps its own [`DecodeTracker`] and sends the plan's stored payloads.
+/// what went out. With a [`super::VideoPacketizer`] per destination, that's
+/// the packetizer: plan against [`super::VideoPacketizer::decode_tracker`]
+/// and send the plan via [`super::VideoPacketizer::push_frame`] before
+/// [`super::VideoPacketizer::start_frame`]. With one shared packetizer, each
+/// destination's forwarder keeps its own [`DecodeTracker`] and sends the
+/// plan's stored payloads.
 #[derive(Clone, Debug, Default)]
 pub struct CatchupIndex {
     /// Retained frames, in increasing `seq` order.

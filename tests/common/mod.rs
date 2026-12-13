@@ -164,8 +164,10 @@ impl<Ctx, S: PayloadSink> VideoHandler<Ctx> for Repacketize<'_, S> {
         if let Some(p) = fs.parameters() {
             self.packetizer.set_parameters(p).unwrap();
         }
-        self.packetizer
-            .start_frame(VideoFrameInfo::from(&*fs), &mut self.sink);
+        let info = VideoFrameInfo::from(&*fs);
+        #[cfg(feature = "unstable-frame-deps")]
+        let info = info.with_deps(*fs.deps());
+        self.packetizer.start_frame(info, &mut self.sink);
         Accumulate::No
     }
 

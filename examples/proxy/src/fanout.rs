@@ -505,7 +505,9 @@ impl VideoHandler<PacketContext> for FanOut<'_> {
                 d.joined = true;
             }
         }
-        let frame = VideoFrameInfo::from(&*fs);
+        // With dependencies, a congested downstream can resume before the next
+        // random access point if nothing it needs was dropped.
+        let frame = VideoFrameInfo::from(&*fs).with_deps(*fs.deps());
         let parameters = fs.parameters();
         self.each(|p, sink| {
             if let Some(parameters) = parameters

@@ -4340,6 +4340,140 @@ mod packetizer_tests {
         assert_eq!(r.take(), [rec(true, true, b"\x65r")]);
     }
 
+    /// A frame with deps: `seq` with references `refs` and reference set
+    /// `live`, in the GOP starting at `rap_seq`.
+    fn deps_frame(seq: u64, rap_seq: u64, refs: &[u64], live: &[u64]) -> VideoFrameInfo {
+        let deps = crate::codec::deps::FrameDeps::for_test(seq, rap_seq, refs, live, false);
+        VideoFrameInfo {
+            deps: Some(deps),
+            ..frame(seq as i64, seq == rap_seq)
+        }
+    }
+
+    /// Sends a single-NAL frame, returning what was delivered.
+    fn send(p: &mut Packetizer, r: &mut Recorder, f: VideoFrameInfo) -> Vec<Recorded> {
+        let nal: &[u8] = if f.is_random_access_point {
+            b"\x65i"
+        } else {
+            b"\x41p"
+        };
+        p.start_frame(f, r);
+        p.push_unit(Position::Complete, &[nal], r);
+        p.end_frame(r);
+        r.take()
+    }
+
+    /// With deps, after congestion drops a frame, the packetizer resumes at
+    /// the first frame that doesn't depend on it, before the next random
+    /// access point. This is Smart Codec's structure: a long-term IDR, P
+    /// frames referencing the previous frame, and refresh frames
+    /// referencing only the IDR.
+    #[test]
+    fn throttle_with_deps() {
+        let mut p = packetizer(ParameterSetInsertion::Never);
+        let mut r = Recorder::default();
+        assert_eq!(send(&mut p, &mut r, deps_frame(2, 2, &[], &[2])).len(), 1);
+        assert_eq!(
+            send(&mut p, &mut r, deps_frame(3, 2, &[2], &[2, 3])).len(),
+            1
+        );
+        r.congested = true;
+        assert_eq!(send(&mut p, &mut r, deps_frame(4, 2, &[3], &[2, 4])), []);
+        r.congested = false;
+        assert_eq!(send(&mut p, &mut r, deps_frame(5, 2, &[4], &[2, 5])), []);
+        assert_eq!(
+            send(&mut p, &mut r, deps_frame(6, 2, &[2], &[2, 6])),
+            [rec(true, true, b"\x41p")]
+        );
+        assert_eq!(p.decode_tracker().last_delivered(), Some(6));
+        assert!(p.decode_tracker().holds(2) && p.decode_tracker().holds(6));
+    }
+
+    /// Truncating a frame mid-way leaves it undelivered, so frames
+    /// referencing it are dropped.
+    #[test]
+    fn throttle_truncation_with_deps() {
+        let mut p = packetizer(ParameterSetInsertion::Never);
+        let mut r = Recorder::default();
+        send(&mut p, &mut r, deps_frame(2, 2, &[], &[2]));
+        p.start_frame(deps_frame(3, 2, &[2], &[2, 3]), &mut r);
+        p.push_unit(Position::Complete, &[b"\x41a"], &mut r);
+        r.congested = true;
+        p.push_unit(Position::Complete, &[b"\x41b"], &mut r);
+        p.end_frame(&mut r);
+        assert_eq!(
+            r.take(),
+            [rec(false, true, b"\x41a"), rec(true, false, b"\xc1")]
+        );
+        r.congested = false;
+        assert!(!p.decode_tracker().holds(3));
+        assert_eq!(send(&mut p, &mut r, deps_frame(4, 2, &[3], &[2, 4])), []);
+    }
+
+    /// A new packetizer starts at a random access point, skipping an open
+    /// GOP's leading pictures that reference the previous GOP, unless a
+    /// catchup plan brings it up to date.
+    #[test]
+    fn join_with_deps() {
+        use crate::codec::deps::CatchupIndex;
+        let frames = [
+            deps_frame(2, 2, &[], &[2]),
+            deps_frame(3, 2, &[2], &[2, 3]),
+            deps_frame(4, 2, &[3], &[2, 4]),
+        ];
+        let mut index = CatchupIndex::default();
+        for f in &frames {
+            index.push(f.deps.as_ref().unwrap(), 1).for_each(drop);
+        }
+
+        // Without catchup, frame 5 is dropped.
+        let mut p = packetizer(ParameterSetInsertion::Never);
+        let mut r = Recorder::default();
+        assert_eq!(send(&mut p, &mut r, deps_frame(5, 2, &[4], &[2, 5])), []);
+
+        // With it, frame 5 is sent.
+        let mut p = packetizer(ParameterSetInsertion::Never);
+        let plan = index.plan(p.decode_tracker()).unwrap();
+        assert_eq!(plan.seqs(), [2, 3, 4]);
+        for &s in plan.seqs() {
+            assert_eq!(send(&mut p, &mut r, frames[s as usize - 2]).len(), 1);
+        }
+        assert_eq!(
+            send(&mut p, &mut r, deps_frame(5, 2, &[4], &[2, 5])).len(),
+            1
+        );
+
+        // A CRA at 6: its RASL picture 7 references 5, from the previous GOP.
+        // A packetizer that joins at 6 skips 7 but sends 8.
+        let mut p = packetizer(ParameterSetInsertion::Never);
+        assert_eq!(
+            send(&mut p, &mut r, deps_frame(6, 6, &[], &[5, 6])).len(),
+            1
+        );
+        assert_eq!(send(&mut p, &mut r, deps_frame(7, 6, &[5, 6], &[6])), []);
+        assert_eq!(
+            send(&mut p, &mut r, deps_frame(8, 6, &[6], &[6, 8])).len(),
+            1
+        );
+    }
+
+    /// With deps, a discontinuity forgets the receiver's references but
+    /// keeps its position. Numbering that restarts forgets both.
+    #[test]
+    fn discontinuity_with_deps() {
+        let mut p = packetizer(ParameterSetInsertion::Never);
+        let mut r = Recorder::default();
+        send(&mut p, &mut r, deps_frame(2, 2, &[], &[2]));
+        send(&mut p, &mut r, deps_frame(3, 2, &[2], &[2, 3]));
+        p.discontinuity(&mut r);
+        assert_eq!(send(&mut p, &mut r, deps_frame(4, 2, &[2], &[2, 4])), []);
+        assert_eq!(p.decode_tracker().last_delivered(), Some(3));
+
+        // A new depacketizer without `with_first_seq` numbers frames afresh.
+        assert_eq!(send(&mut p, &mut r, deps_frame(3, 2, &[2], &[2, 3])), []);
+        assert_eq!(send(&mut p, &mut r, deps_frame(2, 2, &[], &[2])).len(), 1);
+    }
+
     /// Misuse of `push_unit` and `end_frame` is tolerated rather than panicking.
     #[test]
     fn misuse() {
