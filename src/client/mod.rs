@@ -3906,6 +3906,14 @@ mod tests {
     /// Describes, sets up stream 0 via TCP, and plays a session against the
     /// mock server, using the Reolink test data.
     async fn play_tcp(options: SessionOptions) -> (Session<Playing>, crate::tokio::Connection) {
+        play_tcp_with_setup(options, include_bytes!("testdata/reolink_setup.txt")).await
+    }
+
+    /// As [`play_tcp`], but with the given `SETUP` response.
+    async fn play_tcp_with_setup(
+        options: SessionOptions,
+        setup_response: &'static [u8],
+    ) -> (Session<Playing>, crate::tokio::Connection) {
         let (conn, mut server) = connect_to_mock().await;
         let url = Url::parse("rtsp://192.168.5.206:554/h264Preview_01_main").unwrap();
         let (session, _) = tokio::join!(
@@ -3921,11 +3929,7 @@ mod tests {
             async {
                 session.setup(0, SetupOptions::default()).await.unwrap();
             },
-            req_response(
-                &mut server,
-                msg::Method::SETUP,
-                response(include_bytes!("testdata/reolink_setup.txt"))
-            ),
+            req_response(&mut server, msg::Method::SETUP, response(setup_response)),
         );
         let (session, _) = tokio::join!(
             session.play(PlayOptions::default()),
@@ -4267,21 +4271,27 @@ mod tests {
         drop(server);
     }
 
-    /// Over UDP, reports go from the stream's RTCP socket to the server's RTCP
-    /// port.
-    #[tokio::test]
-    async fn receiver_reports_udp() {
-        init_logging();
+    /// A session from [`play_udp`], with the server's end.
+    struct UdpPlaying {
+        session: Session<Playing>,
+        server: crate::tokio::Connection,
+        server_udp: crate::tokio::UdpPair,
+        client_rtp_addr: SocketAddr,
+        client_rtcp_addr: SocketAddr,
+    }
+
+    /// Describes, sets up stream 0 via UDP, and plays a session against the
+    /// mock server, using the Reolink test data. The `SETUP` response gives
+    /// the SSRC, [`REOLINK_SSRC`], and the `PLAY` response's `RTP-Info` says
+    /// the first RTP sequence number is `0x41d4`, so the receiver holds
+    /// nothing back at the start.
+    async fn play_udp(options: SessionOptions, udp: UdpTransportOptions) -> UdpPlaying {
         let (conn, mut server) = connect_to_mock().await;
         let url = Url::parse("rtsp://192.168.5.206:554/h264Preview_01_main").unwrap();
 
         // DESCRIBE.
         let (session, _) = tokio::join!(
-            Session::describe_with_conn(
-                conn,
-                SessionOptions::default().receiver_reports(ReceiverReportPolicy::Always),
-                url
-            ),
+            Session::describe_with_conn(conn, options, url),
             req_response(
                 &mut server,
                 msg::Method::DESCRIBE,
@@ -4295,10 +4305,7 @@ mod tests {
         let ((), client_rtp_port) = tokio::join!(
             async {
                 session
-                    .setup(
-                        0,
-                        SetupOptions::default().transport(Transport::Udp(Default::default())),
-                    )
+                    .setup(0, SetupOptions::default().transport(Transport::Udp(udp)))
                     .await
                     .unwrap();
             },
@@ -4322,7 +4329,8 @@ mod tests {
                     (
                         "Transport",
                         format!(
-                            "RTP/AVP/UDP;unicast;client_port={client_port};server_port={}-{}",
+                            "RTP/AVP/UDP;unicast;client_port={client_port};server_port={}-{};\
+                             ssrc={REOLINK_SSRC:08X}",
                             server_udp.rtp_port,
                             server_udp.rtp_port + 1
                         ),
@@ -4363,16 +4371,40 @@ mod tests {
                 response(include_bytes!("testdata/reolink_play.txt"))
             ),
         );
-        let session = session.unwrap();
+        UdpPlaying {
+            session: session.unwrap(),
+            server,
+            server_udp,
+            client_rtp_addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), client_rtp_port),
+            client_rtcp_addr,
+        }
+    }
+
+    /// Over UDP, reports go from the stream's RTCP socket to the server's RTCP
+    /// port.
+    #[tokio::test]
+    async fn receiver_reports_udp() {
+        init_logging();
+        let UdpPlaying {
+            session,
+            server: _server,
+            server_udp,
+            client_rtp_addr,
+            client_rtcp_addr,
+        } = play_udp(
+            SessionOptions::default().receiver_reports(ReceiverReportPolicy::Always),
+            UdpTransportOptions::default(),
+        )
+        .await;
         tokio::pin!(session);
         let (ssrc, cname, _) = report_writer(&mut session);
         set_report_due(
             &mut session,
             tokio::time::Instant::now() + std::time::Duration::from_secs(3600),
         );
+        let mut buf = [0u8; 1500];
 
         // RTP.
-        let client_rtp_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), client_rtp_port);
         for seq in [0x41d4, 0x41d5] {
             server_udp
                 .rtp_socket
@@ -4402,6 +4434,255 @@ mod tests {
             ),
             (REOLINK_SSRC, 0x41d5, 0)
         );
+    }
+
+    /// Polls `session` once, returning the sequence number and continuity of
+    /// the RTP packet it yields, if any.
+    fn poll_rtp_once(session: &mut Session<Playing>) -> Option<(u16, crate::rtp::Continuity)> {
+        use futures::FutureExt as _;
+        match session.next_item().now_or_never()? {
+            Some(Ok(PlayingItem::Rtp(p))) => {
+                Some((p.header().sequence_number(), p.packet().meta.continuity))
+            }
+            o => panic!("unexpected item: {o:#?}"),
+        }
+    }
+
+    /// Returns an interleaved data message on channel 0 holding [`rtp_pkt`].
+    fn interleaved_rtp(seq: u16) -> Vec<u8> {
+        let pkt = rtp_pkt(seq, 0);
+        let mut msg = vec![b'$', 0];
+        msg.extend_from_slice(&u16::try_from(pkt.len()).unwrap().to_be_bytes());
+        msg.extend_from_slice(&pkt);
+        msg
+    }
+
+    /// Writes `data` to the RTSP connection as is, regardless of message
+    /// boundaries.
+    async fn write_raw(server: &mut crate::tokio::Connection, mut data: &[u8]) {
+        while !data.is_empty() {
+            let n = std::future::poll_fn(|cx| server.poll_write_vectored(cx, (data, &[])))
+                .await
+                .unwrap();
+            data = &data[n..];
+        }
+        // Let the session's next poll start with a fresh cooperative budget.
+        tokio::task::yield_now().await;
+    }
+
+    /// Plays a session via TCP whose `SETUP` response gives the SSRC,
+    /// [`REOLINK_SSRC`], so the receiver needn't wait for the source to leave
+    /// probation before returning its first packet.
+    async fn play_tcp_known_ssrc() -> (Session<Playing>, crate::tokio::Connection) {
+        let setup = std::str::from_utf8(include_bytes!("testdata/reolink_setup.txt"))
+            .unwrap()
+            .replace(
+                "interleaved=0-1",
+                &format!("interleaved=0-1;ssrc={REOLINK_SSRC:08X}"),
+            );
+        play_tcp_with_setup(SessionOptions::default(), setup.leak().as_bytes()).await
+    }
+
+    /// `next_item` yields each interleaved packet as soon as its last byte
+    /// arrives, when the bytes arrive one at a time.
+    ///
+    /// Without an expected SSRC, the first packet is an exception: it waits
+    /// for the second to end the source's probation (or for up to a second).
+    #[tokio::test(start_paused = true)]
+    async fn next_item_bytewise() {
+        use crate::rtp::Continuity;
+        init_logging();
+        for known_ssrc in [true, false] {
+            let (mut session, mut server) = if known_ssrc {
+                play_tcp_known_ssrc().await
+            } else {
+                play_tcp(SessionOptions::default()).await
+            };
+            let mut stream = Vec::new();
+            let mut ends = Vec::new();
+            for seq in 0x41d4..0x41d7 {
+                stream.extend_from_slice(&interleaved_rtp(seq));
+                ends.push((stream.len(), seq));
+            }
+            let t0 = tokio::time::Instant::now();
+            let mut ends = ends.into_iter().peekable();
+            for (i, b) in stream.iter().enumerate() {
+                write_raw(&mut server, std::slice::from_ref(b)).await;
+                let mut expected = Vec::new();
+                if let Some((_, seq)) = ends.next_if(|&(end, _)| end == i + 1) {
+                    if !known_ssrc && seq == 0x41d5 {
+                        expected.push((0x41d4, Continuity::Contiguous));
+                    }
+                    if known_ssrc || seq != 0x41d4 {
+                        expected.push((seq, Continuity::Contiguous));
+                    }
+                }
+                let actual: Vec<_> = std::iter::from_fn(|| poll_rtp_once(&mut session)).collect();
+                assert_eq!(actual, expected, "known_ssrc={known_ssrc}, after byte {i}");
+            }
+            assert!(ends.next().is_none());
+            assert_eq!(tokio::time::Instant::now(), t0);
+        }
+    }
+
+    /// `next_item` yields an interleaved packet as soon as its last byte
+    /// arrives, when the same read ends partway into the next message: into
+    /// its 4-byte interleaved header, or just past it.
+    #[tokio::test(start_paused = true)]
+    async fn next_item_read_ends_in_next_message() {
+        use crate::rtp::Continuity;
+        init_logging();
+        let (mut session, mut server) = play_tcp_known_ssrc().await;
+        let mut seq = 0x41d4;
+        let mut msg = interleaved_rtp(seq);
+        let mut last = msg.pop().unwrap();
+        write_raw(&mut server, &msg).await;
+        assert_eq!(poll_rtp_once(&mut session), None);
+        for split in 1..=6 {
+            // The last byte of `seq`, then the start of the next.
+            let mut next = interleaved_rtp(seq + 1);
+            write_raw(&mut server, &[&[last], &next[..split]].concat()).await;
+            assert_eq!(
+                poll_rtp_once(&mut session),
+                Some((seq, Continuity::Contiguous)),
+                "split {split}"
+            );
+            assert_eq!(poll_rtp_once(&mut session), None, "split {split}");
+
+            // All but the last byte of the next.
+            last = next.pop().unwrap();
+            write_raw(&mut server, &next[split..]).await;
+            assert_eq!(poll_rtp_once(&mut session), None, "split {split}");
+            seq += 1;
+        }
+        write_raw(&mut server, &[last]).await;
+        assert_eq!(
+            poll_rtp_once(&mut session),
+            Some((seq, Continuity::Contiguous))
+        );
+    }
+
+    /// Sends RTP packet `seq` from `from` to the session's stream 0, then
+    /// polls the session until it has read the packet, without letting paused
+    /// time advance. Returns the RTP packet the session yields, if any.
+    async fn deliver_udp(
+        session: &mut Session<Playing>,
+        from: &UdpSocket,
+        to: SocketAddr,
+        seq: u16,
+    ) -> Option<(u16, crate::rtp::Continuity)> {
+        from.send_to(&rtp_pkt(seq, 0), to).await.unwrap();
+        let queued = |session: &Session<Playing>| {
+            let socket = &session.0.udp[0].as_ref().unwrap().rtp;
+            let mut b = [MaybeUninit::uninit(); 1];
+            socket2::SockRef::from(socket).peek(&mut b).is_ok()
+        };
+
+        // Wait for the kernel to queue the datagram. Sleeping the thread
+        // rather than the task keeps the runtime from advancing time.
+        for _ in 0..1000 {
+            if queued(session) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(queued(session), "datagram {seq:#x} should be queued");
+
+        // Each yield lets the runtime poll for I/O readiness, with no wait.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if let Some(item) = poll_rtp_once(session) {
+                return Some(item);
+            }
+            if !queued(session) {
+                return None; // read, and held or dropped.
+            }
+        }
+        panic!("session didn't read datagram {seq:#x}");
+    }
+
+    /// Over UDP, in-order packets are yielded with no hold. A gap holds the
+    /// packets after it until the reorder buffer's `max_delay` passes (when
+    /// the session wakes by itself) or it holds `max_packets`; then the gap
+    /// counts as loss.
+    #[tokio::test(start_paused = true)]
+    async fn udp_reorder_hold() {
+        use crate::rtp::Continuity;
+        const MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+        init_logging();
+        let UdpPlaying {
+            mut session,
+            server: _server,
+            server_udp,
+            client_rtp_addr,
+            ..
+        } = play_udp(
+            SessionOptions::default(),
+            UdpTransportOptions::default().reorder(
+                crate::rtp::ReorderOptions::default()
+                    .max_delay(MAX_DELAY)
+                    .max_packets(2),
+            ),
+        )
+        .await;
+        let from = &server_udp.rtp_socket;
+        let t0 = tokio::time::Instant::now();
+
+        // In order. `RTP-Info` supplied the first sequence number, so even
+        // the first packet isn't held.
+        for seq in [0x41d4, 0x41d5] {
+            assert_eq!(
+                deliver_udp(&mut session, from, client_rtp_addr, seq).await,
+                Some((seq, Continuity::Contiguous))
+            );
+        }
+        assert_eq!(tokio::time::Instant::now(), t0);
+
+        // A gap, given up on after exactly `MAX_DELAY`.
+        assert_eq!(
+            deliver_udp(&mut session, from, client_rtp_addr, 0x41d7).await,
+            None
+        );
+        match session.next_item().await {
+            Some(Ok(PlayingItem::Rtp(p))) => assert_eq!(
+                (p.header().sequence_number(), p.packet().meta.continuity),
+                (0x41d7, Continuity::from_loss(1))
+            ),
+            o => panic!("unexpected item: {o:#?}"),
+        }
+        assert_eq!(tokio::time::Instant::now(), t0 + MAX_DELAY);
+
+        // The missing packet is now late, and dropped.
+        assert_eq!(
+            deliver_udp(&mut session, from, client_rtp_addr, 0x41d6).await,
+            None
+        );
+        assert_eq!(
+            deliver_udp(&mut session, from, client_rtp_addr, 0x41d8).await,
+            Some((0x41d8, Continuity::Contiguous))
+        );
+
+        // A gap, given up on when `max_packets` are held.
+        for seq in [0x41da, 0x41db] {
+            assert_eq!(
+                deliver_udp(&mut session, from, client_rtp_addr, seq).await,
+                None
+            );
+        }
+        assert_eq!(
+            deliver_udp(&mut session, from, client_rtp_addr, 0x41dc).await,
+            Some((0x41da, Continuity::from_loss(1)))
+        );
+        assert_eq!(
+            poll_rtp_once(&mut session),
+            Some((0x41db, Continuity::Contiguous))
+        );
+        assert_eq!(
+            poll_rtp_once(&mut session),
+            Some((0x41dc, Continuity::Contiguous))
+        );
+        assert_eq!(poll_rtp_once(&mut session), None);
+        assert_eq!(tokio::time::Instant::now(), t0 + MAX_DELAY);
     }
 
     #[test]
