@@ -1,0 +1,46 @@
+name: Interop
+
+# Retina against third-party RTSP servers and clients (MediaMTX, ffmpeg,
+# live555, GStreamer, VLC): the ignored tests of `interop/`, in the image of
+# `interop/Dockerfile`, as `scripts/interop.sh` runs them anywhere. Nightly and
+# on demand, not on every push: they take minutes, and the image takes longer
+# to build the first time.
+on:
+  schedule:
+    - cron: '37 8 * * *'
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: Test name filter(s), space-separated; empty for all
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  interop:
+    name: Interop (Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run the interop tests
+        env:
+          FILTER: ${{ inputs.filter }}
+          RETINA_INTEROP_OUT: interop-out
+        # $FILTER unquoted: zero or more words.
+        run: scripts/interop.sh $FILTER
+      - name: Upload each test's files
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: interop-out
+          path: interop-out
+          retention-days: 14

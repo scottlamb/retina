@@ -1,0 +1,21 @@
+[package]
+name = "retina-interop"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "Interop tests of Retina against third-party RTSP servers and clients"
+
+# The tests are all #[ignore]d: they start external programs (MediaMTX, ffmpeg,
+# live555, GStreamer, VLC), which skip when missing. Run them with
+# `cargo test -p retina-interop -- --ignored`, or in Docker with every tool via
+# `scripts/interop.sh`. See src/lib.rs.
+
+[dependencies]
+anyhow = "1.0.41"
+hex = "0.4.3"
+md-5 = "0.10"
+retina = { path = ".." }
+serde_json = "1"
+tokio = { version = "1.13.0", features = ["macros", "rt", "sync", "time"] }
+url = "2.2.1"

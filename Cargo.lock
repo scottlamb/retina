@@ -2512,6 +2512,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "retina-interop"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "md-5",
+ "retina",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "rfc6381-codec"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
