@@ -134,3 +134,15 @@ required-features = ["h265", "unstable-send"]
 [[test]]
 name = "open_gop"
 required-features = ["h264", "unstable-send"]
+
+[[test]]
+name = "alloc_client"
+required-features = ["h264", "tokio"]
+
+[[test]]
+name = "alloc_server"
+required-features = ["h264", "unstable-send"]
+
+[[test]]
+name = "alloc_logging"
+required-features = ["h264", "tokio"]
