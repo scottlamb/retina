@@ -146,3 +146,7 @@ required-features = ["h264", "unstable-send"]
 [[test]]
 name = "alloc_logging"
 required-features = ["h264", "tokio"]
+
+[[test]]
+name = "roundtrip_loss"
+required-features = ["unstable-send"]

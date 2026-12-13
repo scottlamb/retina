@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e49928607e3f8e13aceaf52b1b2f90523c69c446399d8c660e648c8cb744f279 # shrinks to choices = [Choice { kind: 200, sei: None, slices: [[0, 0, 0, 0], [0, 0, 0, 0]] }], options = Options { max_payload_size: 8, aggregate: false, insertion: Never }, drops = [true, false, false, false, false, false, false, false, false, false, true, false, false, false, false, true, false, false, false, false, false, true, false, false, false, false, false, true, false, false, false, false, false, false, false, true, false, true, false, false, true, true, false, false, true, false, false, true, false, false, false, true, false, false, false, false, false, true, true, true, true, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, false]
