@@ -718,7 +718,7 @@ impl ProfileTierLevel {
                 let sub_layer_profile_present_flag =
                     sub_layer_present_flags & (1 << (15 - 2 * i)) != 0;
                 let sub_layer_level_present_flag =
-                    sub_layer_present_flags & (1 << (14 - 2 * i + 1)) != 0;
+                    sub_layer_present_flags & (1 << (14 - 2 * i)) != 0;
                 if sub_layer_profile_present_flag {
                     r.skip(2, "sub_layer_profile_space")?;
                     r.skip(1, "sub_layer_tier_flag")?;
@@ -1531,6 +1531,59 @@ mod tests {
         let rfc6381_codec = sps.rfc6381_codec();
         assert_eq!(rfc6381_codec, "hvc1.1.6.H123.00");
         assert_eq!(sps.all_pixel_dimensions().unwrap().display, (1920, 1080));
+    }
+
+    /// Sub-layer profile and level info is skipped according to its own flags.
+    #[test]
+    fn profile_tier_level_sub_layers() {
+        init_logging();
+
+        // A profile with profile_idc 1, then arbitrary non-zero bytes so the
+        // data needs no emulation prevention.
+        const PROFILE: [u8; 11] = [
+            0x01, 0x60, 0x11, 0x22, 0x33, 0x90, 0x44, 0x55, 0x66, 0x77, 0x88,
+        ];
+        for sub_layer_present in [
+            [(false, false), (false, false), (false, false)],
+            [(true, false), (false, false), (false, false)],
+            [(false, false), (false, true), (false, false)],
+            [(true, false), (false, true), (true, true)],
+        ] {
+            let mut data = Vec::new();
+            data.extend_from_slice(&PROFILE);
+            data.push(93); // general_level_idc
+
+            // (sub_layer_profile_present_flag, sub_layer_level_present_flag)
+            // pairs, padded to 8 pairs with reserved_zero_2bits.
+            let mut flags = 0u16;
+            for (i, &(profile, level)) in sub_layer_present.iter().enumerate() {
+                flags |= u16::from(profile) << (15 - 2 * i);
+                flags |= u16::from(level) << (14 - 2 * i);
+            }
+            data.extend_from_slice(&flags.to_be_bytes());
+            for &(profile, level) in &sub_layer_present {
+                if profile {
+                    data.extend_from_slice(&PROFILE);
+                }
+                if level {
+                    data.push(90); // sub_layer_level_idc
+                }
+            }
+            data.push(0xab); // sentinel following the PTL.
+
+            let mut r = LoggingBitReader(h264_reader::rbsp::BitReader::new(
+                h264_reader::rbsp::ByteReader::without_skip(&data[..]),
+            ));
+            let ptl = ProfileTierLevel::from_bits(&mut r, true, 3)
+                .unwrap_or_else(|e| panic!("{sub_layer_present:?}: {e:?}"));
+            assert_eq!(ptl.general_level_idc, 93);
+            assert_eq!(ptl.profile.unwrap().general_profile_idc(), 1);
+            assert_eq!(
+                r.read::<8, u8>("sentinel").ok(),
+                Some(0xab),
+                "{sub_layer_present:?}"
+            );
+        }
     }
 
     #[test]
