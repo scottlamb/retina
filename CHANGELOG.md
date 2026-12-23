@@ -1,3 +1,8 @@
+## unreleased
+
+*   add `UdpTransportOptions::require_same_source` to refuse a `SETUP` response
+    that directs UDP packets to an address other than the RTSP server's.
+
 ## `v0.4.22` (2026-11-11)
 
 *   bump MSRV to 1.96 (from 1.88).

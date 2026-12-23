@@ -686,10 +686,27 @@ impl std::str::FromStr for Transport {
 #[non_exhaustive]
 pub struct TcpTransportOptions;
 
-/// Per-stream UDP transport options (placeholder for future expansion).
+/// Per-stream UDP transport options.
 #[derive(Clone, Default, Debug)]
 #[non_exhaustive]
-pub struct UdpTransportOptions;
+pub struct UdpTransportOptions {
+    require_same_source: bool,
+}
+
+impl UdpTransportOptions {
+    /// If true, fails `SETUP` when the server's `Transport` response header has a `source` which
+    /// differs from the address of the RTSP connection, before sending anything to it.
+    ///
+    /// By default (false), Retina honors any `source`, as RFC 2326 section 12.39 allows: it sends
+    /// packets to that address (to open firewall holes, and any RTCP receiver reports) and receives
+    /// the stream's data from it. Set this to true if the caller restricts which hosts it may
+    /// contact, so that a server can't direct packets to others.
+    #[inline]
+    pub fn require_same_source(mut self, require_same_source: bool) -> Self {
+        self.require_same_source = require_same_source;
+        self
+    }
+}
 
 impl SessionOptions {
     /// Uses the given credentials when/if the server requests digest authentication.
@@ -1877,7 +1894,7 @@ impl Session<Described> {
                 *inner.flags |= SessionFlag::TcpStreams as u8;
                 None
             }
-            Transport::Udp(_) => {
+            Transport::Udp(udp_options) => {
                 // Bind an ephemeral UDP port on the same local address used to connect
                 // to the RTSP server.
                 let local_ip = conn.inner.ctx().local_addr.ip();
@@ -1905,6 +1922,7 @@ impl Session<Described> {
                         rtcp: pair.rtcp_socket,
                         read_buf: crate::buf::MarkBuf::new(65536),
                     },
+                    udp_options,
                 ))
             }
         };
@@ -2001,16 +2019,33 @@ impl Session<Described> {
                 }));
                 udp_sockets = None;
             }
-            Some((mut ctx, sockets)) => {
+            Some((mut ctx, sockets, udp_options)) => {
                 // TODO: RFC 2326 section 12.39 says "If the source address for
                 // the stream is different than can be derived from the RTSP
                 // endpoint address (the server in playback or the client in
                 // recording), the source MAY be specified." Not MUST,
                 // unfortunately. But let's see if we can get away with this
                 // for now.
+                let rtsp_peer = conn.inner.ctx().peer_addr.ip();
                 let source = match response.source {
+                    Some(s)
+                        if udp_options.require_same_source
+                            && s.to_canonical() != rtsp_peer.to_canonical() =>
+                    {
+                        bail!(ErrorInt::RtspResponseError {
+                            conn_ctx: *conn_ctx,
+                            msg_ctx,
+                            method: msg::Method::SETUP,
+                            cseq,
+                            status,
+                            description: format!(
+                                "Transport header has source={s}, which differs from the RTSP \
+                                 server's address {rtsp_peer}"
+                            ),
+                        });
+                    }
                     Some(s) => s,
-                    None => conn.inner.ctx().peer_addr.ip(),
+                    None => rtsp_peer,
                 };
                 let server_port = response.server_port.ok_or_else(|| {
                     wrap!(ErrorInt::RtspResponseError {
@@ -4964,6 +4999,123 @@ mod tests {
             keepalives += 1;
         }
         assert_eq!(keepalives, 3); // at 30, 60, and 90 s.
+    }
+
+    /// Tests [`UdpTransportOptions::require_same_source`].
+    #[tokio::test]
+    async fn udp_require_same_source() {
+        init_logging();
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let elsewhere = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        for (require, rtsp_peer, source, expect_ok) in [
+            (false, elsewhere, Some("127.0.0.1"), true),
+            (true, elsewhere, Some("127.0.0.1"), false),
+            (true, localhost, Some("127.0.0.1"), true),
+            (true, localhost, None, true),
+            (
+                true,
+                IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+                Some("127.0.0.1"),
+                true,
+            ),
+        ] {
+            let case = format!("require={require} rtsp_peer={rtsp_peer} source={source:?}");
+            let (client, server) = mock_pair();
+            let client_addr = SocketAddr::new(localhost, 1234);
+            let server_addr = SocketAddr::new(rtsp_peer, 554);
+            let conn = RtspConnection {
+                inner: crate::tokio::Connection::from_duplex(
+                    client,
+                    client_addr,
+                    server_addr,
+                    usize::MAX,
+                ),
+                channels: ChannelMappings::default(),
+                next_cseq: 1,
+                seen_unassigned: false,
+            };
+            let mut server =
+                crate::tokio::Connection::from_duplex(server, server_addr, client_addr, usize::MAX);
+            let url = Url::parse("rtsp://192.168.5.206:554/h264Preview_01_main").unwrap();
+            let (session, _) = tokio::join!(
+                Session::describe_with_conn(conn, SessionOptions::default(), url),
+                req_response(
+                    &mut server,
+                    msg::Method::DESCRIBE,
+                    response(include_bytes!("testdata/reolink_describe.txt"))
+                ),
+            );
+            let mut session = session.unwrap();
+
+            let server_udp = crate::tokio::UdpPair::for_ip(localhost).unwrap();
+            let mut headers = msg::Headers::default();
+            let source = source.map(|s| format!(";source={s}")).unwrap_or_default();
+            for (name, value) in [
+                ("Session", "F8F8E425".to_owned()),
+                (
+                    "Transport",
+                    format!(
+                        "RTP/AVP/UDP;unicast{source};server_port={}-{}",
+                        server_udp.rtp_port,
+                        server_udp.rtp_port + 1
+                    ),
+                ),
+            ] {
+                headers.insert(
+                    msg::HeaderName::try_from(name).unwrap(),
+                    msg::HeaderValue::try_from(value).unwrap(),
+                );
+            }
+            let setup_response = msg::Response {
+                status_code: StatusCode::OK,
+                reason_phrase: "OK".to_owned(),
+                headers,
+            };
+            let (result, _) = tokio::join!(
+                session.setup(
+                    0,
+                    SetupOptions::default().transport(Transport::Udp(
+                        UdpTransportOptions::default().require_same_source(require)
+                    )),
+                ),
+                req_response(
+                    &mut server,
+                    msg::Method::SETUP,
+                    (setup_response, Bytes::new())
+                ),
+            );
+            if expect_ok {
+                result.expect(&case);
+            } else {
+                let e = result.expect_err(&case);
+                assert!(
+                    matches!(*e.0, ErrorInt::RtspResponseError { .. }),
+                    "{case}: {e}"
+                );
+            }
+
+            // The first packet to reach each server socket is the hole punch, or if the source was
+            // refused, this marker.
+            let marker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            for (socket, port, hole_punch) in [
+                (
+                    &server_udp.rtp_socket,
+                    server_udp.rtp_port,
+                    &HOLE_PUNCH_RTP[..],
+                ),
+                (
+                    &server_udp.rtcp_socket,
+                    server_udp.rtp_port + 1,
+                    &HOLE_PUNCH_RTCP[..],
+                ),
+            ] {
+                marker.send_to(b"marker", (localhost, port)).await.unwrap();
+                let mut buf = [0u8; 1500];
+                let (n, _) = socket.recv_from(&mut buf).await.unwrap();
+                let expected = if expect_ok { hole_punch } else { b"marker" };
+                assert_eq!(&buf[..n], expected, "{case}");
+            }
+        }
     }
 
     /// Over UDP, reports go from the stream's RTCP socket to the server's RTCP
