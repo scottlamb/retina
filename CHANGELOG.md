@@ -1,3 +1,9 @@
+## unreleased
+
+*   fewer read syscalls with TCP on platforms that use epoll or kqueue: don't
+    follow each read with another that finds the socket empty, as `v0.4.20`
+    through `v0.4.22` did.
+
 ## `v0.4.22` (2026-11-11)
 
 *   bump MSRV to 1.96 (from 1.88).
