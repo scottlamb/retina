@@ -2740,11 +2740,12 @@ mod tests {
             for first_pkt_len in 2..ANNEX_B_NALS.len() - 1 {
                 let mut buf = MarkBuf::new(64);
                 // Advance the write position so that FU-A data will wrap.
-                // Write `wrap_offset` bytes of dummy data, then advance
-                // unparsed past it so reclaim can free it.
+                // Write `fill` bytes of dummy data, then advance unparsed past
+                // all but one of them so reclaim can free them. The one left
+                // keeps the ring from starting over at index 0.
                 let fill = 64 - wrap_offset;
                 buf.extend(&vec![0xAA; fill]);
-                buf.advance_unparsed(buf.end());
+                buf.advance_unparsed(buf.end() - 1);
                 // Now the next write starts at position `fill` in the
                 // 64-byte ring, so after `wrap_offset` bytes it wraps.
 

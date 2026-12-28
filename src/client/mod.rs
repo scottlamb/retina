@@ -3756,12 +3756,12 @@ mod tests {
     async fn udp_recv_scatters_across_ring_wrap() {
         let (a, b) = udp_socketpair().await;
 
-        // Position `end` 10 bytes short of the ring's end, and consume
-        // everything, so the free space wraps and its first half is 10 bytes.
+        // Position `end` 10 bytes short of the ring's end, and consume all but
+        // a byte, so the free space wraps and its first half is 10 bytes.
         let mut read_buf = crate::buf::MarkBuf::new(128 * 1024);
         let head = read_buf.capacity() - 10;
         read_buf.extend(&vec![0u8; head]);
-        read_buf.advance_unparsed(read_buf.end());
+        read_buf.advance_unparsed(read_buf.end() - 1);
 
         let datagram: Vec<u8> = (0..100u8).collect();
         b.send(&datagram).await.unwrap();
