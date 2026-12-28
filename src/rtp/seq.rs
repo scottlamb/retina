@@ -275,6 +275,10 @@ mod tests {
         assert_eq!(s.update(20_001), Arrival::Restart);
         assert_eq!((s.base_seq, s.max_seq, s.received), (20_001, 20_001, 1));
         assert_eq!(s.report(), Some((0, 0, 20_001)));
+
+        // A fresh source's first jump is a stray, even to 0xffff.
+        let mut s = valid_seq(1000);
+        assert_eq!(s.update(0xffff), Arrival::Stray);
     }
 
     #[test]

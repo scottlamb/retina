@@ -962,6 +962,21 @@ mod tests {
         assert_eq!((c.unselected, c.sources, c.strays, c.lost), (3, 2, 0, 0));
     }
 
+    /// Candidates' packets are held until one is selected, up to the limit;
+    /// past it, the oldest are dropped.
+    #[test]
+    fn candidate_overflow() {
+        let reorder = ReorderOptions::default()
+            .max_delay(Duration::ZERO)
+            .max_packets(1);
+        let mut f = Fixture::new(&[96], ReceiverOptions::default().reorder(reorder));
+        f.push(10, 96, 1, 0);
+        f.push(20, 96, 1, 0); // not in sequence, so still on probation.
+        f.push(100, 96, 2, 0);
+        assert_eq!(f.pop(0), []);
+        assert_eq!(f.r.counters().unselected, 1);
+    }
+
     /// Without an expected SSRC, a lone source which sends one packet, as a
     /// sparse metadata stream might, is selected after a second.
     #[test]
@@ -1042,9 +1057,10 @@ mod tests {
     fn payload_type_set() {
         let mut s: PayloadTypeSet = [97, 0, 127, 97].into_iter().collect();
         assert_eq!(s.iter().collect::<Vec<_>>(), [0, 97, 127]);
-        assert!(s.contains(127) && !s.contains(96) && !s.contains(200));
+        assert!(s.contains(127) && !s.contains(96) && !s.contains(128) && !s.contains(200));
         assert!(s.insert(96));
         assert!(!s.insert(96));
+        assert!(!s.is_empty());
         assert_eq!(format!("{s:?}"), "{0, 96, 97, 127}");
         assert!(PayloadTypeSet::new().is_empty());
     }
@@ -1136,6 +1152,22 @@ mod tests {
         assert_eq!(after_sr(7), [Continuity::from_loss(2)]);
         assert_eq!(after_sr(4), []); // late.
         assert_eq!(after_sr(20_000), [Continuity::Contiguous]);
+
+        // The limits of "far": as in `seq`, `MAX_DROPOUT` ahead or more than
+        // `MAX_MISORDER` behind.
+        let first = |seq: u16| {
+            let mut f = Fixture::new(&[96], tcp().ssrc(1).initial_sequence_number(5));
+            f.push(seq, 96, 1, 0);
+            f.pop(0).into_iter().map(|p| p.3).collect::<Vec<_>>()
+        };
+        let loss = Continuity::from_loss;
+        assert_eq!(first(5 + MAX_DROPOUT - 1), [loss(MAX_DROPOUT - 1)]);
+        assert_eq!(first(5 + MAX_DROPOUT), [Continuity::Contiguous]);
+        assert_eq!(first(5u16.wrapping_sub(MAX_MISORDER)), []); // late.
+        assert_eq!(
+            first(5u16.wrapping_sub(MAX_MISORDER + 1)),
+            [Continuity::Contiguous]
+        );
     }
 
     /// A sender report from another source isn't placed on the timeline, so
@@ -1232,7 +1264,18 @@ mod tests {
         let mut f = Fixture::new(&[96], tcp().ssrc(1).max_sources(1));
         f.push(1, 96, 1, 0);
         assert_eq!(f.push(1, 96, 2, 0), Pushed::Unselected { first: false });
+        assert_eq!(f.r.counters().unselected, 1);
         assert_eq!(f.seqs(0), [1]);
+
+        // Over UDP, a forgotten source's buffered packets count as unselected.
+        let opts = ReceiverOptions::default().ssrc(1).max_sources(2);
+        let mut f = Fixture::new(&[96], opts);
+        f.push(1, 96, 1, 0);
+        f.push(1, 96, 2, 0);
+        f.push(2, 96, 2, 0);
+        assert_eq!(f.r.counters().unselected, 0);
+        f.push(1, 96, 3, 1);
+        assert_eq!(f.r.counters().unselected, 2);
     }
 
     /// Over UDP, the selected source's packets are reordered; an unselected
@@ -1248,6 +1291,14 @@ mod tests {
         assert_eq!(f.seqs(50), [1, 2]);
         assert_eq!(f.r.counters().unselected, 1);
         assert_eq!(f.r.poll_timeout(), None);
+
+        // Before the expected source arrives, another's are dropped once due
+        // too, rather than held as a candidate's would be.
+        let mut f = Fixture::new(&[96], ReceiverOptions::default().ssrc(1));
+        f.push(1, 96, 2, 0);
+        assert_eq!(f.r.poll_timeout(), Some(f.at(50)));
+        assert_eq!(f.seqs(50), []);
+        assert_eq!(f.r.counters().unselected, 1);
     }
 
     /// `Received::packet_ref` supplies the pin position, so a depacketizer

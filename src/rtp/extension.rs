@@ -575,6 +575,22 @@ mod tests {
     }
 
     #[test]
+    fn extensions_map() {
+        let t = AbsCaptureTime {
+            capture_time: crate::NtpTimestamp(1 << 32),
+            estimated_capture_clock_offset: None,
+        };
+        let mut e = Extensions::default();
+        assert!(e.is_empty());
+        assert_eq!(e.insert(t), None);
+        assert!(!e.is_empty());
+        assert_eq!(e.get::<AbsCaptureTime>(), Some(&t));
+        assert_eq!(e.remove::<AbsCaptureTime>(), Some(t));
+        assert_eq!(e.remove::<AbsCaptureTime>(), None);
+        assert!(e.is_empty());
+    }
+
+    #[test]
     fn one_byte_elements() {
         // RFC 8285 section 4.2's example: ID 1 with 1 byte, padding, ID 2
         // with 2 bytes, then ID 15, which ends processing.

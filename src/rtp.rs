@@ -577,6 +577,67 @@ mod tests {
         assert!(!pkt.header.mark());
     }
 
+    /// CSRCs, extensions and padding each move the payload's bounds.
+    #[test]
+    fn validate_layouts() {
+        const HDR: [u8; 12] = [0x80, 0x60, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3];
+        let pkt = |b0: u8, rest: &[u8]| {
+            let mut p = HDR.to_vec();
+            p[0] = b0;
+            p.extend_from_slice(rest);
+            p
+        };
+        let csrcs = [1, 1, 1, 1, 2, 2, 2, 2];
+
+        // Two CSRCs, then the payload.
+        let p = pkt(0x82, &[&csrcs[..], b"xy"].concat());
+        assert_eq!(PacketHeader::validate(&p[..]).unwrap().payload, 20..22);
+        assert!(PacketHeader::validate(&p[..19]).is_err());
+
+        // An empty extension after the CSRCs, ending the packet exactly.
+        let p = pkt(0x92, &[&csrcs[..], &[0xab, 0xcd, 0, 0]].concat());
+        let v = PacketHeader::validate(&p[..]).unwrap();
+        assert_eq!(v.payload, 24..24);
+        let e = v.extension.unwrap();
+        assert_eq!((e.profile, e.data), (0xabcd, 24..24));
+        for short in [21, 22, 23] {
+            assert_eq!(
+                PacketHeader::validate(&p[..short]),
+                Err(ParseError("extension is after end of packet")),
+                "{short}"
+            );
+        }
+
+        // An extension of one word without CSRCs.
+        let p = pkt(0x90, &[0xab, 0xcd, 0, 1, 9, 9, 9, 9, b'z']);
+        let v = PacketHeader::validate(&p[..]).unwrap();
+        assert_eq!(v.payload, 20..21);
+        assert_eq!(v.extension.unwrap().data, 16..20);
+        assert_eq!(
+            PacketHeader::validate(&p[..19]),
+            Err(ParseError("payload start is after end of packet"))
+        );
+
+        // Padding: two payload bytes, then three of padding, the last its count.
+        let p = pkt(0xa0, b"ab\0\0\x03");
+        assert_eq!(PacketHeader::validate(&p[..]).unwrap().payload, 12..14);
+        let p = pkt(0xa0, b"\x01");
+        assert_eq!(PacketHeader::validate(&p[..]).unwrap().payload, 12..12);
+        let p = pkt(0xa0, b"");
+        let e = PacketHeader::validate(&p[..]).unwrap_err();
+        assert_eq!(e.to_string(), "missing padding");
+        let p = pkt(0xa0, b"\x00");
+        assert_eq!(
+            PacketHeader::validate(&p[..]),
+            Err(ParseError("invalid padding length 0"))
+        );
+        let p = pkt(0xa0, b"\x02");
+        assert_eq!(
+            PacketHeader::validate(&p[..]),
+            Err(ParseError("bad padding"))
+        );
+    }
+
     fn meta() -> ReceivedPacketMeta<()> {
         crate::rtp::ReceivedPacketMeta {
             ctx: (),

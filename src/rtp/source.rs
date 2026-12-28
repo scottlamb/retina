@@ -417,5 +417,12 @@ mod tests {
         assert_eq!(s.drain(&buf, t0), 2);
         push(&mut s, &mut buf, 7, 0, t0);
         assert_eq!(pop(&mut s, &buf), (7, Continuity::from_loss(3)));
+
+        // A restart dropped since the last packet returned is a discontinuity.
+        push(&mut s, &mut buf, 20_000, 0, t0);
+        push(&mut s, &mut buf, 20_001, 0, t0);
+        assert_eq!(s.drain(&buf, t0), 1);
+        push(&mut s, &mut buf, 20_002, 0, t0);
+        assert_eq!(pop(&mut s, &buf), (20_002, Continuity::Discontinuity));
     }
 }

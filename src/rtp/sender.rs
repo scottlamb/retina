@@ -466,6 +466,7 @@ mod tests {
         let pkt = s.packet(ts, true, &[b"ab", b"cde"]);
         let raw = pkt.to_vec();
         assert_eq!(raw.len(), pkt.len());
+        assert!(!pkt.is_empty());
         let ValidatedPacket {
             header, payload, ..
         } = PacketHeader::validate(&raw[..]).unwrap();
@@ -476,6 +477,11 @@ mod tests {
         assert_eq!(header.sequence_number(), 0xffff);
         assert_eq!(header.timestamp(), 110);
         assert_eq!(header.ssrc(), 0x1234_5678);
+        assert_eq!(s.ssrc(), 0x1234_5678);
+        assert_eq!(s.rtp_timestamp(ts), 110);
+        s.set_max_payload_size(500);
+        assert_eq!(s.max_payload_size(), 500);
+        assert_eq!((s.packet_count(), s.octet_count()), (1, 5));
         assert_eq!(s.next_sequence_number(), 0);
         s.skip();
         assert_eq!(s.next_sequence_number(), 1);
@@ -495,6 +501,33 @@ mod tests {
         assert_eq!(sr.ssrc(), 0x1234_5678);
         assert_eq!(sr.ntp_timestamp().0, 0x0102_0304_0506_0708);
         assert_eq!(sr.rtp_timestamp(), 110);
+
+        s.packet(ts, false, &[b"f"]);
+        assert_eq!((s.packet_count(), s.octet_count()), (2, 6));
+    }
+
+    #[test]
+    fn report_schedule() {
+        use std::time::Duration;
+        let mut s = Sender::new(96, SenderOptions::default());
+        let now = std::time::Instant::now();
+        assert!(s.report_due(now));
+        s.report_sent(now);
+        assert!(!s.report_due(now));
+        // The interval is 5 s × [0.5, 1.5) / (e − 3/2), so about [2.05, 6.16) s.
+        assert!(!s.report_due(now + Duration::from_secs(2)));
+        assert!(s.report_due(now + Duration::from_millis(6200)));
+    }
+
+    #[test]
+    fn sink_discontinuity() {
+        use crate::codec::PayloadSink as _;
+        let mut s = Sender::new(96, SenderOptions::default().initial_sequence_number(5));
+        s.set_max_payload_size(500);
+        let mut sink = s.sink(|_| {});
+        assert_eq!(sink.max_payload_size(), 500);
+        sink.discontinuity();
+        assert_eq!(s.next_sequence_number(), 6);
     }
 
     #[test]
@@ -508,6 +541,13 @@ mod tests {
 
         let mut ext = Vec::new();
         s.serialize_extensions(&values, &mut ext);
+        #[cfg(feature = "unstable-extensions")]
+        {
+            use crate::codec::PayloadSink as _;
+            let mut via_sink = Vec::new();
+            s.sink(|_| {}).serialize_extensions(&values, &mut via_sink);
+            assert_eq!(via_sink, ext);
+        }
         let raw = s
             .packet_with_extensions(ts, false, &ext, &[b"xyz"])
             .to_vec();

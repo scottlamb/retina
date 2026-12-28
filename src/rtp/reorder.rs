@@ -700,6 +700,12 @@ mod tests {
         f.push(12, 60);
         assert_eq!(f.r.poll_timeout(), Some(f.t0 + Duration::from_millis(60)));
         assert_eq!(f.pop(60), [12]);
+
+        // The start can move back even with held packets far ahead of it.
+        let mut f = Fixture::new(ReorderOptions::default());
+        f.push(1000, 0);
+        f.push(2999, 0);
+        assert_eq!(f.push(950, 0).0, Pushed::Held);
     }
 
     #[test]
@@ -711,7 +717,9 @@ mod tests {
         f.push(8, 61);
         assert_eq!(f.pop(61), []);
         assert_eq!(f.push(6, 62).0, Pushed::Held);
+        assert_eq!(f.r.len(), 3);
         assert_eq!(f.pop(62), [6, 7, 8]);
+        assert_eq!(f.r.len(), 0);
     }
 
     #[test]
@@ -770,6 +778,8 @@ mod tests {
         f.push(2, 60);
         assert_eq!(f.push(2, 60).0, Pushed::Duplicate);
         assert_eq!(f.push(0, 60).0, Pushed::Late);
+        let c = f.r.counters();
+        assert_eq!((c.duplicates, c.late), (1, 1));
     }
 
     #[test]
@@ -904,6 +914,23 @@ mod tests {
     }
 
     /// A held packet whose data the buffer revokes is discarded, not returned.
+    /// Packets ready after a restart can be evicted too.
+    #[test]
+    fn evicted_after_restart() {
+        let mut f = Fixture::new(ReorderOptions::default());
+        f.buf.set_max_retained(30); // each packet is 13 bytes.
+        f.push(1000, 0);
+        f.push(1001, 0);
+        assert_eq!(f.pop(50), [1000, 1001]);
+        f.push(1003, 60); // held at 26, waiting for 1002.
+        f.push(10, 60); // stray.
+        f.push(11, 60); // restart: 1003 is ready.
+        f.push(12, 60); // reclaiming before this revokes 1003's mark.
+        assert_eq!(f.pop(60), [11, 12]);
+        let c = f.r.counters();
+        assert_eq!((c.strays, c.restarts, c.evicted), (1, 1, 1));
+    }
+
     #[test]
     fn evicted() {
         let mut f = Fixture::new(ReorderOptions::default());

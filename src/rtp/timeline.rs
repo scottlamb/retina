@@ -158,6 +158,21 @@ mod tests {
         assert_eq!(o.map(rtp, 3_990).unwrap().elapsed(), 2_990);
     }
 
+    /// After unanchoring, a new source's timestamps are mapped near the start
+    /// again, even if the previous source's had wrapped.
+    #[test]
+    fn unanchor() {
+        let mut o = Output::new(RATE, Some(0xffff_fff0));
+        let mut e = Extender::default();
+        for ts in [0xffff_fff0, 0x10] {
+            o.map(e.advance_to(ts).unwrap(), ts).unwrap();
+        }
+        o.unanchor();
+        let mut e = Extender::default();
+        let ts = e.advance_to(0x20).unwrap();
+        assert_eq!(o.map(ts, 0x20).unwrap().elapsed(), 0x30);
+    }
+
     #[test]
     fn overflow() {
         let mut e = Extender {
