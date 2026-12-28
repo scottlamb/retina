@@ -593,7 +593,6 @@ dependencies = [
  "futures",
  "itertools 0.14.0",
  "log",
- "mylog",
  "rcgen 0.14.7",
  "retina",
  "rustls",
