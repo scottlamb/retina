@@ -172,6 +172,13 @@ struct Feeder {
     buf: MarkBuf,
     seq: u16,
     d: VideoDepacketizer<()>,
+
+    /// Packets to report lost before the next one pushed.
+    lost: u16,
+
+    /// Header extensions for the next packet pushed.
+    #[cfg(feature = "unstable-extensions")]
+    extensions: retina::rtp::Extensions,
 }
 
 impl Feeder {
@@ -179,11 +186,21 @@ impl Feeder {
         Self {
             buf: MarkBuf::new(1 << 16),
             seq: 0,
+            lost: 0,
+            #[cfg(feature = "unstable-extensions")]
+            extensions: Default::default(),
             d: VideoDepacketizer::new(
                 &PayloadFormat::new("video", codec.encoding_name, 90_000).with_fmtp(codec.fmtp),
             )
             .unwrap(),
         }
+    }
+
+    /// Loses `n` packets: skips their sequence numbers, so the next push
+    /// reports the loss.
+    fn lose(&mut self, n: u16) {
+        self.seq = self.seq.wrapping_add(n);
+        self.lost += n;
     }
 
     /// Pushes a packet, returning the events it caused.
@@ -195,8 +212,10 @@ impl Feeder {
             self.seq,
             0x1234,
             mark,
-            Continuity::Contiguous,
+            Continuity::from_loss(std::mem::take(&mut self.lost)),
         );
+        #[cfg(feature = "unstable-extensions")]
+        let meta = meta.with_extensions(std::mem::take(&mut self.extensions));
         self.seq = self.seq.wrapping_add(1);
         let pos = self.buf.end();
         self.buf.extend(payload);
@@ -472,6 +491,24 @@ fn cut_through() {
                 ],
                 "{ctx}"
             );
+
+            // Empty fragments: the start's header goes out at once; an empty
+            // middle has nothing to send.
+            assert_eq!(
+                f.events(0, false, &(codec.fu)(codec.idr, true, false, b""), &mut h),
+                [Data(Position::Start, codec.idr.to_vec())],
+                "{ctx}"
+            );
+            assert_eq!(
+                f.events(0, false, &(codec.fu)(codec.idr, false, false, b""), &mut h),
+                [],
+                "{ctx}"
+            );
+            assert_eq!(
+                f.events(0, false, &(codec.fu)(codec.idr, false, true, b"x"), &mut h),
+                [Data(Position::End, b"x".to_vec())],
+                "{ctx}"
+            );
             let slice4 = cat(codec.idr, b"slice 4");
             assert_eq!(
                 f.events(0, true, &slice4, &mut h),
@@ -645,5 +682,254 @@ mod repacketize {
                 "{ctx}"
             );
         }
+    }
+}
+
+/// [`VideoDepacketizer::with_first_seq`] numbers frames after the given seq,
+/// its initial loss placeholder.
+#[cfg(feature = "unstable-frame-deps")]
+#[test]
+fn first_seq() {
+    struct Seqs(Vec<u64>);
+    impl VideoHandler<()> for Seqs {
+        fn frame_start(&mut self, _: &mut VideoFrameStart<'_, ()>) -> Accumulate {
+            Accumulate::No
+        }
+
+        fn data(&mut self, _: &VideoData<'_>) {}
+
+        fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, ()>) {
+            self.0.push(fe.deps().seq());
+        }
+
+        fn loss(&mut self, _: &Loss<'_, ()>) {}
+    }
+    for codec in CODECS {
+        let mut f = Feeder::new(codec);
+        f.d = VideoDepacketizer::new(
+            &PayloadFormat::new("video", codec.encoding_name, 90_000).with_fmtp(codec.fmtp),
+        )
+        .unwrap()
+        .with_first_seq(100);
+        let mut h = Seqs(Vec::new());
+        f.push(0, true, &cat(codec.idr, b"slice 1"), &mut h);
+        f.push(3000, true, &cat(codec.trail, b"p"), &mut h);
+        assert_eq!(h.0, [101, 102], "{}", codec.encoding_name);
+    }
+}
+
+/// [`VideoDepacketizer::set_max_frame_bytes`] allows a frame of exactly the
+/// limit; a frame over it is lost, and its remaining packets dropped.
+#[test]
+fn max_frame_bytes() {
+    for codec in CODECS {
+        let ctx = codec.encoding_name;
+        let slice1 = cat(codec.idr, b"slice 1");
+        let slice2 = cat(codec.idr, b"slice 2");
+        let mut f = Feeder::new(codec);
+        f.d.set_max_frame_bytes(2 * slice1.len());
+        let mut h = Recorder::new(Accumulate::Yes);
+        f.events(0, false, &slice1, &mut h);
+        assert_eq!(
+            f.events(0, false, &slice2, &mut h),
+            [Data(Position::Complete, slice2.clone())],
+            "{ctx}"
+        );
+        assert_eq!(f.events(0, false, &slice2, &mut h), [Lost], "{ctx}");
+        assert_eq!(f.events(0, true, &slice2, &mut h), [], "{ctx}");
+        let next = cat(codec.idr, b"next");
+        assert_eq!(
+            f.events(3000, true, &next, &mut h),
+            [
+                Start {
+                    random_access_point: true
+                },
+                Data(Position::Complete, next.clone()),
+                End {
+                    random_access_point: true
+                },
+            ],
+            "{ctx}"
+        );
+    }
+}
+
+/// After loss within an access unit, its remaining packets are dropped
+/// silently, even ones which could start a new access unit. A fragment
+/// without its start is corrupt, unless its start was lost.
+#[test]
+fn loss_within_access_unit() {
+    for codec in CODECS {
+        let ctx = codec.encoding_name;
+        let slice = cat(codec.idr, b"slice");
+        let fu_start = (codec.fu)(codec.idr, true, false, b"sli");
+        let fu_end = (codec.fu)(codec.idr, false, true, b"ce");
+        let mut f = Feeder::new(codec);
+        let mut h = Recorder::new(Accumulate::Yes);
+        f.events(0, false, &fu_start, &mut h);
+        f.lose(1);
+        assert_eq!(f.events(0, false, &fu_end, &mut h), [Lost], "{ctx}");
+        assert_eq!(f.events(0, true, &slice, &mut h), [], "{ctx}");
+
+        // A fragment without its start, with no loss: corrupt.
+        f.events(3000, false, &slice, &mut h);
+        assert_eq!(f.events(3000, true, &fu_end, &mut h), [Lost], "{ctx}");
+
+        // ...but after loss, the loss was already reported.
+        f.events(6000, false, &slice, &mut h);
+        f.lose(1);
+        assert_eq!(f.events(9000, true, &fu_end, &mut h), [Lost], "{ctx}");
+        assert_eq!(
+            f.events(12000, true, &slice, &mut h),
+            [
+                Start {
+                    random_access_point: true
+                },
+                Data(Position::Complete, slice.clone()),
+                End {
+                    random_access_point: true
+                },
+            ],
+            "{ctx}"
+        );
+    }
+}
+
+/// An aggregation packet's last NAL may be just a NAL header; a trailing
+/// byte too short for a length is an error.
+#[test]
+fn aggregation_packet_lengths() {
+    for codec in CODECS {
+        let ctx = codec.encoding_name;
+        let slice = cat(codec.idr, b"slice");
+        let mut f = Feeder::new(codec);
+        let mut h = Recorder::new(Accumulate::Yes);
+        // An end of sequence NAL: just a header.
+        let eos: &[u8] = match codec.idr.len() {
+            1 => b"\x0b",
+            _ => b"\x48\x01",
+        };
+        let ap = (codec.ap)(&[&slice, eos]);
+        let events = f.events(0, true, &ap, &mut h);
+        assert!(!events.contains(&Lost), "{ctx}: {events:?}");
+        let mut ap = (codec.ap)(&[&slice]);
+        ap.push(0);
+        assert_eq!(f.events(3000, true, &ap, &mut h), [Lost], "{ctx}");
+        let ap = (codec.ap)(&[&slice, b""]);
+        assert_eq!(f.events(6000, true, &ap, &mut h), [Lost], "{ctx}");
+    }
+}
+
+/// A payload too short for a NAL header is corrupt; one of just a NAL
+/// header isn't.
+#[test]
+fn short_payloads() {
+    for codec in CODECS {
+        let ctx = codec.encoding_name;
+        let mut f = Feeder::new(codec);
+        let mut h = Recorder::new(Accumulate::Yes);
+        let short = &codec.idr[..codec.idr.len() - 1];
+        assert_eq!(f.events(0, true, short, &mut h), [Lost], "{ctx}");
+
+        // A fragmentation unit without its FU header.
+        let fu = (codec.fu)(codec.idr, true, true, b"");
+        let short = &fu[..fu.len() - 1];
+        assert_eq!(f.events(1000, true, short, &mut h), [Lost], "{ctx}");
+
+        // An end of sequence NAL: just a header.
+        let eos: &[u8] = match codec.idr.len() {
+            1 => b"\x0b",
+            _ => b"\x48\x01",
+        };
+        let events = f.events(3000, true, eos, &mut h);
+        assert!(!events.contains(&Lost), "{ctx}: {events:?}");
+    }
+}
+
+/// A packet's header extensions reach the frame it's part of.
+#[cfg(feature = "unstable-extensions")]
+#[test]
+fn extensions() {
+    use retina::rtp::{AbsCaptureTime, Extensions};
+    struct Check(Option<AbsCaptureTime>);
+    impl VideoHandler<()> for Check {
+        fn frame_start(&mut self, fs: &mut VideoFrameStart<'_, ()>) -> Accumulate {
+            self.0 = fs.extensions().get::<AbsCaptureTime>().cloned();
+            Accumulate::No
+        }
+    }
+    let t = AbsCaptureTime {
+        capture_time: retina::NtpTimestamp(1 << 32),
+        estimated_capture_clock_offset: None,
+    };
+    for codec in CODECS {
+        let mut f = Feeder::new(codec);
+        let mut h = Check(None);
+        f.extensions = Extensions::default().with(t);
+        f.push(0, true, &cat(codec.idr, b"slice"), &mut h);
+        assert_eq!(h.0, Some(t), "{}", codec.encoding_name);
+    }
+}
+
+/// A (prefix) SEI NAL with an incorrect mark doesn't end the access unit:
+/// it must precede the picture's slices, so they're still to come.
+#[test]
+fn sei_with_mark() {
+    for codec in CODECS {
+        let sei: &[u8] = match codec.idr.len() {
+            1 => b"\x06\xe5\x01\xa7\x80",
+            _ => b"\x4e\x01\xe5\x01\xa7\x80",
+        };
+        let slice = cat(codec.idr, b"slice");
+        let mut f = Feeder::new(codec);
+        let mut h = Recorder::new(Accumulate::Yes);
+        let mut events = f.events(0, true, sei, &mut h);
+        events.extend(f.events(0, true, &slice, &mut h));
+        assert_eq!(
+            events,
+            [
+                Start {
+                    random_access_point: true
+                },
+                Data(Position::Complete, sei.to_vec()),
+                Data(Position::Complete, slice),
+                End {
+                    random_access_point: true
+                },
+            ],
+            "{}",
+            codec.encoding_name
+        );
+    }
+}
+
+/// A timestamp change after a (prefix) SEI doesn't end the access unit, as
+/// an SEI can't be its last NAL unit. The access unit takes the new
+/// timestamp.
+#[test]
+fn timestamp_change_after_sei() {
+    struct Timestamps(Vec<i64>);
+    impl VideoHandler<()> for Timestamps {
+        fn frame_start(&mut self, fs: &mut VideoFrameStart<'_, ()>) -> Accumulate {
+            self.0.push(fs.timestamp().timestamp());
+            Accumulate::No
+        }
+
+        fn data(&mut self, _: &VideoData<'_>) {}
+
+        fn frame_end(&mut self, _: &mut VideoFrameEnd<'_, ()>) {}
+
+        fn loss(&mut self, _: &Loss<'_, ()>) {}
+    }
+    for codec in CODECS {
+        let sei: &[u8] = match codec.idr.len() {
+            1 => b"\x06\xe5\x01\xa7\x80",
+            _ => b"\x4e\x01\xe5\x01\xa7\x80",
+        };
+        let mut f = Feeder::new(codec);
+        let mut h = Timestamps(Vec::new());
+        f.push(0, false, sei, &mut h);
+        f.push(3000, true, &cat(codec.idr, b"slice"), &mut h);
+        assert_eq!(h.0, [3000], "{}", codec.encoding_name);
     }
 }

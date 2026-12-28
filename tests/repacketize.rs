@@ -617,7 +617,7 @@ fn extensions_round_trip() {
     let mut f = Feeder::new();
     f.extension_ids = ids;
     let mut check = Check::default();
-    let mut saw_full_first = false;
+    let (mut saw_full_first, mut saw_full_rest) = (false, false);
     for pkt in &out {
         let v = retina::rtp::PacketHeader::validate(&pkt.raw[..]).unwrap();
         assert_eq!(v.extension.is_some(), pkt.frame_start);
@@ -625,10 +625,13 @@ fn extensions_round_trip() {
         // The extension block counts against the payload size limit.
         let after_header = pkt.raw.len() - 12;
         assert!(after_header <= usize::from(MAX_PAYLOAD_SIZE));
-        saw_full_first |= pkt.frame_start && after_header == usize::from(MAX_PAYLOAD_SIZE);
+        let full = after_header == usize::from(MAX_PAYLOAD_SIZE);
+        saw_full_first |= pkt.frame_start && full;
+        saw_full_rest |= !pkt.frame_start && full;
         f.push(&pkt.raw, &mut d, &mut check);
     }
     assert!(saw_full_first, "some first packet should fill the limit");
+    assert!(saw_full_rest, "later packets' payloads get the whole limit");
     assert_eq!(check.frames, reference_frames().len());
 }
 

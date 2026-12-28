@@ -510,3 +510,23 @@ fn throttle() {
     }
     assert!(saw_truncation && saw_clean_drop);
 }
+
+/// A packetizer refuses parameters for another codec, keeping its own.
+#[cfg(feature = "h264")]
+#[test]
+fn set_parameters_other_codec() {
+    let h265 = VideoParameters::from_h265_parameter_sets(
+        [b64(VPS), b64(SPS), b64(PPS)].iter().map(|s| &s[..]),
+    )
+    .unwrap();
+    let h264 = VideoParameters::from_h264_parameter_sets([
+        &b"\x67\x4d\x00\x2a\x95\xa8\x1e\x00\x89\xf9\x61\x00\x00\x03\x00\x01\x00\x00\x03\x00\x32\x84"[..],
+        b"\x68\xee\x3c\x80",
+    ])
+    .unwrap();
+    for (own, other) in [(&h265, &h264), (&h264, &h265)] {
+        let mut p = VideoPacketizer::new(own, VideoPacketizerOptions::default()).unwrap();
+        p.set_parameters(other).unwrap_err();
+        assert_eq!(p.parameters(), own);
+    }
+}

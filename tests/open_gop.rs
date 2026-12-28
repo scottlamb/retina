@@ -181,7 +181,8 @@ fn expected(
 
 #[test]
 fn open_gop() {
-    for max_payload_size in [1400, 16, 3] {
+    // 1 is below the minimum of an FU header plus one byte, which is used instead.
+    for max_payload_size in [1400, 16, 3, 1] {
         let (pkts, starts) = packets(OPEN_GOP, max_payload_size);
 
         // From the start: everything is decodable.
