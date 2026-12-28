@@ -182,6 +182,10 @@
     does, per `client::TeardownPolicy` and tracked in the session's
     `SessionGroup`, until success or the session's expiration. A dropped
     `Session` now uses it internally.
+*   client: `InitialTimestampPolicy::Default` now means `Permissive`. It was
+    `Require`, so by default `PLAY` failed with any server which doesn't send
+    `rtptime` (such as MediaMTX) when playing more than one stream. Use `Require`
+    if you'd rather fail than risk streams which aren't aligned with each other.
 *   H.265: reject an SPS with an out-of-range
     `log2_max_pic_order_cnt_lsb_minus4` rather than overflowing (a panic in
     debug builds) while parsing its long-term reference pictures.

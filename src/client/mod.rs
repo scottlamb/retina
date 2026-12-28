@@ -547,14 +547,17 @@ impl std::str::FromStr for TeardownPolicy {
 #[derive(Copy, Clone, Debug, Default, derive_more::Display)]
 #[non_exhaustive]
 pub enum InitialTimestampPolicy {
-    /// Default policy: currently `Require` when playing multiple streams,
-    /// `Ignore` otherwise.
+    /// Default policy: currently same as `Permissive`.
     #[default]
     #[display("default")]
     Default,
 
-    /// Require the `rtptime` parameter be present and use it to set NPT. Use
-    /// when accurate multi-stream NPT is important.
+    /// When playing multiple streams, require the `rtptime` parameter be
+    /// present for all of them and use it to set NPT. Use when accurate
+    /// multi-stream NPT is important.
+    ///
+    /// With a single stream, there's nothing to align, so `rtptime` is neither
+    /// required nor used.
     #[display("require")]
     Require,
 

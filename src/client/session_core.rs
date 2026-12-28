@@ -788,9 +788,7 @@ impl SetupCore {
                 continue;
             }
             let initial_rtptime = match policy.initial_timestamp {
-                InitialTimestampPolicy::Require | InitialTimestampPolicy::Default
-                    if setup_streams > 1 =>
-                {
+                InitialTimestampPolicy::Require if setup_streams > 1 => {
                     if initial_rtptime.is_none() {
                         return Err(r.error(
                             &conn_ctx,
@@ -804,7 +802,9 @@ impl SetupCore {
                     }
                     initial_rtptime
                 }
-                InitialTimestampPolicy::Permissive if setup_streams > 1 && all_have_time => {
+                InitialTimestampPolicy::Default | InitialTimestampPolicy::Permissive
+                    if setup_streams > 1 && all_have_time =>
+                {
                     initial_rtptime
                 }
                 _ => None,
