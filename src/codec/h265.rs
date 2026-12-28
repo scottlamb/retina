@@ -736,6 +736,7 @@ fn can_end_au(nal_unit_type: nal::UnitType) -> bool {
         nal::UnitType::VpsNut
             | nal::UnitType::SpsNut
             | nal::UnitType::PpsNut
+            | nal::UnitType::PrefixSeiNut
             | nal::UnitType::RsvNvcl41
             | nal::UnitType::RsvNvcl42
             | nal::UnitType::RsvNvcl43
@@ -1447,6 +1448,75 @@ mod tests {
         }
     }
 
+    /// Test that a prefix SEI NAL with the mark bit set doesn't end an access unit.
+    ///
+    /// The TP-Link Tapo C560WS sends prefix SEI NALs as individual RTP packets
+    /// with the mark bit set, at the same timestamp as the picture sent just
+    /// before them. Per H.265 section 7.4.2.4.4, a prefix SEI NAL can't follow the
+    /// last VCL NAL of an access unit, so these belong to the next access unit.
+    /// They must not be returned as a frame of their own with a duplicate timestamp.
+    #[test]
+    fn depacketize_prefix_sei_with_mark() {
+        init_logging();
+        let mut buf = MarkBuf::new(65536);
+        let mut d = super::Depacketizer::new(90_000, Some("profile-id=1;sprop-sps=QgEBAWAAAAMAsAAAAwAAAwBaoAWCAeFja5JFL83BQYFBAAADAAEAAAMADKE=;sprop-pps=RAHA8saNA7NA;sprop-vps=QAEMAf//AWAAAAMAsAAAAwAAAwBarAwAAAMABAAAAwAyqA==")).unwrap();
+        d.set_frame_format(crate::codec::FrameFormat {
+            parameter_set_insertion: crate::codec::ParameterSetInsertion::Never,
+            ..Default::default()
+        });
+        let mut sequence_number = 0;
+        let mut push = |timestamp: i64, payload: &'static [u8]| {
+            let pkt = ReceivedPacketBuilder {
+                ctx: PacketContext::dummy(),
+                stream_id: 0,
+                timestamp: crate::Timestamp {
+                    timestamp,
+                    clock_rate: NonZeroU32::new(90_000).unwrap(),
+                    start: 0,
+                },
+                ssrc: 0,
+                sequence_number,
+                loss: 0,
+                mark: true,
+                payload_type: 0,
+            }
+            .build(payload.iter().copied())
+            .unwrap();
+            sequence_number += 1;
+            push_via_buf(
+                &mut d,
+                crate::rtp::PacketMeta::from_received(&pkt),
+                pkt.payload(),
+                &mut buf,
+            )
+            .unwrap();
+            match d.pull() {
+                Some(Ok(CodecItem::VideoFrame(f))) => Some(f),
+                None => None,
+                o => panic!("unexpected pull result {o:?}"),
+            }
+        };
+
+        // IDR_W_RADL slice.
+        let frame = push(0, b"\x26\x01idr").expect("IDR should complete a frame");
+        assert_eq!(frame.timestamp().timestamp, 0);
+        assert_eq_hex!(frame.data(), b"\x00\x00\x00\x05\x26\x01idr");
+
+        // Two PREFIX_SEI NALs with (incorrect) marks, at the previous picture's timestamp.
+        assert!(push(0, b"\x4e\x01sei 1").is_none());
+        assert!(push(0, b"\x4e\x01sei 2").is_none());
+
+        // TRAIL_R slice of the next picture.
+        let frame = push(3_600, b"\x02\x01trail").expect("TRAIL_R should complete a frame");
+        assert_eq!(frame.timestamp().timestamp, 3_600);
+        assert_eq_hex!(
+            frame.data(),
+            b"\x00\x00\x00\x07\x4e\x01sei 1\
+              \x00\x00\x00\x07\x4e\x01sei 2\
+              \x00\x00\x00\x07\x02\x01trail"
+        );
+    }
+
     #[test]
     fn allow_inconsistent_fu_nal_header() {
         init_logging();
@@ -1708,7 +1778,7 @@ mod tests {
         };
         let e = {
             let pkt = ReceivedPacketBuilder {
-                // plain PREFIX_SEI packet.
+                // plain TRAIL_R packet.
                 ctx: PacketContext::dummy(),
                 stream_id: 0,
                 timestamp: timestamp1,
@@ -1718,7 +1788,7 @@ mod tests {
                 mark: true,
                 payload_type: 0,
             }
-            .build(*b"\x4e\x01plain")
+            .build(*b"\x02\x01plain")
             .unwrap();
             push_via_buf(
                 &mut d,
@@ -1735,7 +1805,7 @@ mod tests {
         let Some(Ok(CodecItem::VideoFrame(f))) = d.pull() else {
             panic!()
         };
-        assert_eq!(f.data, *b"\x00\x00\x00\x07\x4e\x01plain");
+        assert_eq!(f.data, *b"\x00\x00\x00\x07\x02\x01plain");
         assert_eq!(d.pull(), None);
     }
 
