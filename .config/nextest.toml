@@ -1,0 +1,10 @@
+# nextest settings, also used by cargo-mutants (`.cargo/mutants.toml` sets
+# `test_tool = "nextest"`).
+
+[profile.default]
+# The slowest test takes about 4 s (2026-12-13), so this fires only on a hang,
+# e.g. a mutant that spins without yielding on a current-thread runtime, where
+# tokio's paused clock can't fire a test's own timeout. nextest reports such a
+# test as failed (the mutant as caught) rather than letting cargo-mutants'
+# whole-run timeout kill it.
+slow-timeout = { period = "20s", terminate-after = 3 }

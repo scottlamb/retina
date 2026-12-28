@@ -1,0 +1,182 @@
+# cargo-mutants configuration (https://mutants.rs/).
+#
+# To run (needs `cargo install --locked cargo-mutants cargo-nextest`):
+#
+#     cargo mutants -p retina -j 4 -- --test-threads 2
+#
+# Mutants are tested with all features (the interop crate's tests are ignored
+# without its environment). The whole crate is ~5,500 mutants: on a loaded
+# 12-core Mac at -j 5, the codec/RTP/session-core files (~3,000) took 7 hours
+# and the rest (~2,450) 4 hours. Narrow it with `-f src/codec/h264.rs` (or a
+# glob), or to a change with `git diff main | cargo mutants --in-diff
+# /dev/stdin`. Results are in `mutants.out/`; `missed.txt` lists survivors.
+# Each survivor should either get a test or, if it can't change behavior a
+# test could see, an `exclude_re` entry below with its reason.
+#
+# Survivors are triaged in src/codec/{deps,h26x*,h264*,h265*}.rs, src/rtp*,
+# src/buf.rs, and src/client/{rtp,session_core}.rs; elsewhere (e.g.
+# codec/mod.rs, client/mod.rs, jpeg.rs, rtsp/) they're not yet, so an
+# `--in-diff` run's survivors there may predate the change.
+test_tool = "nextest"
+all_features = true
+# A hung test is killed by nextest's slow-timeout (.config/nextest.toml) first.
+minimum_test_timeout = 120
+exclude_globs = [
+    # Test infrastructure: helpers for the crate's own tests and benchmarks.
+    "src/testutil.rs",
+]
+# Mutants that can't change behavior a test could see, each with its reason.
+# Keep this list short, prefer patterns to single mutants, and delete entries
+# with the code they refer to.
+exclude_re = [
+    # Debug output: for logs, not behavior. (Display isn't excluded wholesale:
+    # some of it, e.g. `HeaderName`'s, is how RTSP messages are written.)
+    "<impl (std::)?fmt::Debug for .*>::fmt",
+    # Test helpers, built only for tests (`#[cfg(all(test, ...))]`).
+    "in FrameDeps::for_test$",
+
+    # With no data, the copy loop copies nothing either way.
+    "buf.rs:.*replace > with >= in RingBuf::realloc$",
+    # Marks at equal positions are interchangeable, so inserting before or
+    # after them is the same.
+    "buf.rs:.*replace < with <= in MarkRegistry::add$",
+    # At `floor == min_floor` there's nothing below to revoke, and the ring
+    # advances to the same place; only a debug log differs.
+    "buf.rs:.*replace < with <= in MarkBuf::reclaim$",
+
+    # Only logs a dropped packet, at warn the first time of each kind.
+    "client/rtp.rs:.*in note_dropped$",
+    "client/rtp.rs:.*replace note_dropped with \\(\\)$",
+    # Only picks whether the unknown RTCP SSRC warning is logged.
+    "client/rtp.rs:.*delete ! in StreamPolicy::rtcp$",
+    # Only the text of a corrupt packet's error.
+    "client/rtp.rs:.*replace validate_error -> String",
+    # At `end == body_start`, the byte before is the start code's 1, so the
+    # loop stops either way. (Column 31 is `end > body_start`.)
+    "h26x.rs:\\d+:31: replace > with >= in <impl Iterator for NalUnits<'_>>::next$",
+    # The analyzers never store an empty piece (`add_piece` skips them).
+    "h26x.rs:.*replace > with >= in starts_picture$",
+    # `2v` and `2v - 1` (v > 0) have Exp-Golomb codes of the same length.
+    "h26x.rs:.*replace - with / in <impl .* for TolerantBitReader<'_, R>>::read_se$",
+    # A consistency check that only a bug fails: the parse found the stop bit
+    # there.
+    "h26x.rs:\\d+:48: replace & with \\| in canonical_nal$",
+    # Only whether two adjacent deferred zeros go to the analyzer as one piece
+    # or two; the bytes are the same.
+    "h26x.rs:\\d+:23: replace \\+ with [-*] in Deferred::flush$",
+    # The inner reader is over a slice, whose only I/O error is
+    # `UnexpectedEof`.
+    "h26x.rs:.*replace match guard e.kind\\(\\) == std::io::ErrorKind::UnexpectedEof with true in <impl .* for TolerantBitReader<'_, R>>::finish_rbsp$",
+
+    # Only asserts invariants, for tests and fuzzers; it never fails.
+    "replace Depacketizer<Ctx>::check_invariants with \\(\\)$",
+    # Not advancing past a non-zero byte only sends the next iteration
+    # through the `memchr` branch, which skips it. (Line 179 is the last `i += 1`.)
+    "h264.rs:179:15: replace \\+= with \\*= in process_annex_b$",
+    # Without its own arm, an interleaved-mode NAL falls to the "bad nal
+    # header" error; only the error text differs.
+    "h264.rs:.*delete match arm 25..= 27 \\| 29 in Depacketizer<Ctx>::push_inner$",
+    # A shorter SPS fails to parse anyway: the syntax needs at least 36 bits.
+    "h264.rs:.*replace < with == in parse_sps$",
+    # Later checks reject the same sets; only the error text differs.
+    "h26[45].rs:.*replace \\|\\| with && in InternalParameters::from_sets$",
+    # Only whether to log the warn-once about SPS (or PPS) trailing data.
+    "h264.rs:\\d+:(46|49): (replace && with \\|\\||delete !) in InternalParameters::from_table$",
+    "h265.rs:\\d+:(20|23): (replace && with \\|\\||delete !) in InternalParameters::from_table$",
+    # Known survivor that `exclude_re` can't exclude (cargo-mutants 27.1.0
+    # doesn't apply it to struct field deletions): `delete field nal from
+    # struct KeyedSet expression in InternalParameters::from_table` (h265.rs).
+    # Stored sets are compared tolerating trailing data (`set_matches`), so
+    # storing them raw rather than canonical looks the same.
+    # Counts PPSs instead: with fewer than two, only the SPS one refers to
+    # can be active, so there's nothing to check; with one SPS, checking is
+    # redundant.
+    "h264.rs:.*replace == with != in InternalParameters::has_several_spss$",
+    # Treating an SPS's (or H.265 PPS's) trailing data as significant only
+    # re-parses it to the same parameters.
+    "h26[45]/analyzer.rs:.*replace tolerates_trailing_data -> bool with false$",
+    # Treating an unparseable slice header as incomplete only delays the
+    # frame's start to the access unit's end, where it's handled the same way.
+    "h26[45]/analyzer.rs:.*replace match guard e.kind\\(\\) == std::io::ErrorKind::WouldBlock with true in AuView<'_>::(activate|slice_info)$",
+    # No picture after the recovery point shares its picture order count.
+    "h264/analyzer.rs:.*replace < with <= in AuView<'_>::leading$",
+    # Equal POC LSBs fail the distance check anyway.
+    "h264/analyzer.rs:\\d+:16: replace < with <= in RecoveryPointPoc::msb$",
+    "h264/analyzer.rs:\\d+:23: replace > with >= in RecoveryPointPoc::msb$",
+    # Two bytes left in an H.265 aggregation packet are a length with no NAL,
+    # an error either way; only the error text differs.
+    "h265.rs:\\d+:38: replace < with <= in Depacketizer<Ctx>::push_inner$",
+    # Only whether to log the warn-once about single-fragment FUs.
+    "h26[45].rs:\\d+:32: replace && with \\|\\| in Depacketizer<Ctx>::push_inner$",
+    # Only whether to log the packetizer's warn-onces about mid-GOP changes,
+    # unparsed sets, and invalid NALs.
+    "packetizer.rs:.*delete ! in Packetizer<C>::drop_for_mid_gop_change$",
+    "packetizer.rs:\\d+:20: delete ! in Packetizer<C>::(apply_new_sets|push_nal)$",
+    # A truncated H.265 header's missing byte is zero, so it has a zero
+    # TemporalId plus 1 and is rejected anyway; only the logged reason differs.
+    "packetizer.rs:\\d+:30: replace < with > in Packetizer<C>::push_nal$",
+    # Continuations of a discarded (invalid or filler) unit are discarded
+    # whether flagged so or as continuing a unit never started; only the
+    # misuse log differs.
+    "packetizer.rs:\\d+:(36|40): delete ! in Packetizer<C>::push_nal$",
+    # Access unit validation, only for a log message.
+    "h26[45]/analyzer.rs:.* in (log_access_unit|validate_order)$",
+    "h26[45]/analyzer.rs:.*replace (log_access_unit|validate_order) with \\(\\)$",
+    "h26[45]/analyzer.rs:.*replace == with != in <impl NalAnalyzer<Ctx> for Analyzer<Ctx>>::start_au$",
+    "h26[45]/analyzer.rs:\\d+:(12: delete !|24: replace && with \\|\\|) in Analyzer<Ctx>::finalize$",
+    # Only whether to log the analyzers' warn-once about mid-GOP changes.
+    "h26[45]/analyzer.rs:\\d+:(35: delete !|32: replace && with \\|\\|) in Analyzer<Ctx>::finalize$",
+    # Describes parameter set changes for a log message.
+    "h26x/analyzer.rs:.*NewParams<P>::describe",
+    # A spurious `latest` (never matching) only clears the `parsed` cache,
+    # which is recomputed from the same sets.
+    "h26x/analyzer.rs:.*replace NewParams<P>::get -> Option<&Bytes> with Some\\(",
+    # Logs caller misuse once, or decides whether to.
+    "packetizer.rs:.*Packetizer<C>::misuse( with \\(\\))?$",
+    "packetizer.rs:\\d+:31: replace \\|\\| with && in Packetizer<C>::end_frame$",
+    # The FU-A header's reserved bit is ignored (`_reserved`).
+    "h264.rs:\\d+:44: replace & with [|^] in Depacketizer<Ctx>::push_inner$",
+    "h264.rs:\\d+:58: replace != with == in Depacketizer<Ctx>::push_inner$",
+    # Combining disjoint bit fields: `|` and `^` agree.
+    "h264.rs:\\d+:63: replace \\| with \\^ in Depacketizer<Ctx>::push_inner$",
+    "h264.rs:\\d+:(12|18): replace \\| with \\^ in .*::aggregation_header$",
+    "h265.rs:\\d+:(15|25|40|55): replace \\| with \\^ in .*::aggregation_header$",
+    "h26[45].rs:.*replace \\| with \\^ in .*::(fu_header|filler_header)$",
+    "h265/nal.rs:.*replace \\| with \\^ in Header::(with_unit_type|nuh_layer_id)$",
+    # With one candidate, the index has `Ceil(Log2(1))` = 0 bits, so reading it
+    # is the same as not.
+    "h265/nal.rs:\\d+:(50|54): replace > with >= in SliceParams::parse_refs$",
+    # Reserved bits ORed with fields that don't overlap them. (A bit depth of
+    # 16, `bit_depth_*_minus8` = 8, doesn't fit the record's 3 bits anyway.)
+    "h265/record.rs:.*replace \\| with \\^ in (decoder_configuration_record|append_array)$",
+    # pic_refs: equal LSBs give the previous MSB either way; and the
+    # short-term set (at most 16 pictures) always fits the empty `PicRefs`.
+    # (The latter is pinned by line: the long-term `ok &=` is the same text.)
+    "h265/analyzer.rs:\\d+:20: replace < with <= in pic_refs$",
+    "h265/analyzer.rs:1306:12: replace &= with \\|= in pic_refs$",
+    # `delta_rps` is never 0.
+    "h265/nal.rs:\\d+:22: replace (< with <=|> with >=) in ShortTermRefPicSet::from_bits$",
+    # Ending an access unit of only parameter sets/SEI early yields no frame and
+    # keeps the parameters; only which packet's context starts the frame differs.
+    "h264.rs:\\d+:46: replace match guard can_end_au\\(hdr.nal_unit_type\\(\\)\\) with true in Depacketizer<Ctx>::push_inner$",
+
+    # Counting timestamp overflows: an i64 extended timestamp overflows only
+    # after ~2^32 maximal jumps; `timeline.rs` tests overflow directly. Same
+    # for `Source::pop`'s `dropped` count.
+    "receiver.rs:\\d+:51: replace \\+= with [-*]= in Receiver<T>::pop$",
+    "source.rs:\\d+:26: replace \\+= with [-*]= in Source<T>::pop$",
+
+    # Before starting, `next` is the first held packet's sequence number, so
+    # nothing is skipped either way.
+    "reorder.rs:.*replace match guard self.started with true in Reorderer<T>::pop_inner$",
+
+    # Only picks whether the live555 TCP warning is logged. (Column 28 is
+    # the `&` of `flags & TcpStreams`, 63 its `!=`.)
+    "session_core.rs:\\d+:(28|63): replace .* in SetupCore::play$",
+    # `op` is set only while the connection has a request pending. The one
+    # pending request without `op`, a playing session's keepalive, is refused
+    # by `ConnCore::send` instead, with another message.
+    "session_core.rs:.*replace \\|\\| with && in SetupCore::start$",
+    # `bad_seq` starts out of `u16` range; 2^16 is as good as 2^16 + 1.
+    "seq.rs:.*replace \\+ with \\* in SeqState::init$",
+]
