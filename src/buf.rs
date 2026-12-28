@@ -24,7 +24,8 @@ pub(crate) struct BufRange {
 /// parser via [`crate::inputs::Split`]).
 ///
 /// `start` and `end` are monotonically increasing stream positions;
-/// the index into `buf` is obtained by masking with `buf.len() - 1`.
+/// the index into `buf` is obtained by subtracting `base` and masking with
+/// `buf.len() - 1`.
 ///
 /// ```text
 /// Contiguous data (start_i < end_i):
@@ -45,6 +46,9 @@ pub(crate) struct RingBuf {
 
     /// Stream position one past the last valid byte.
     end: u64,
+
+    /// Stream position at which the ring last started over at index 0.
+    base: u64,
 }
 
 #[allow(dead_code)] // Some methods reserved for future steps.
@@ -57,12 +61,19 @@ impl RingBuf {
             buf: vec![0; capacity].into_boxed_slice(),
             start: 0,
             end: 0,
+            base: 0,
         }
     }
 
     #[inline]
     fn mask(&self) -> usize {
         self.buf.len() - 1
+    }
+
+    /// Index into `buf` of the given stream position.
+    #[inline]
+    fn index(&self, pos: u64) -> usize {
+        (pos - self.base) as usize & self.mask()
     }
 
     /// Stream position of the first valid byte.
@@ -112,7 +123,7 @@ impl RingBuf {
             self.start,
             self.end,
         );
-        let i = pos as usize & self.mask();
+        let i = self.index(pos);
         let contiguous = self.buf.len() - i;
         if let Some(second_len) = len.checked_sub(contiguous) {
             Split::new(&self.buf[i..], &self.buf[..second_len])
@@ -152,15 +163,19 @@ impl RingBuf {
     /// Ensures at least `reserve` bytes of free space (growing if needed).
     /// If `reserve > 0`, the first slice is non-empty.
     pub fn spare_capacity(&mut self, reserve: usize) -> (&mut [u8], &mut [u8]) {
+        if self.is_empty() {
+            // Start over at index 0, so the free space is contiguous and one
+            // non-vectored read can fill it.
+            self.base = self.end;
+        }
         self.reserve(reserve);
         if self.len() == self.buf.len() {
             // Full. `start_i == end_i` below, which is indistinguishable from
             // empty, so special-case it rather than returning the whole ring.
             return (&mut [], &mut []);
         }
-        let mask = self.mask();
-        let end_i = self.end as usize & mask;
-        let start_i = self.start as usize & mask;
+        let end_i = self.index(self.end);
+        let start_i = self.index(self.start);
 
         if end_i < start_i {
             // Data wraps; free space is contiguous [end_i, start_i).
@@ -217,27 +232,12 @@ impl RingBuf {
 
         if data_len > 0 {
             let (s1, s2) = self.split(self.start, data_len).slices();
-            // `start`'s index within the new ring is `start & (new_size - 1)`,
-            // which is *not* necessarily its index within the old ring: it
-            // differs by whichever multiple of the old size `start` has wrapped
-            // by. The data can therefore still wrap around the end of the new
-            // ring, so copy each source half in up to two chunks. `data_len <=
-            // new_size`, so this never overwrites what it just wrote.
-            let mut i = self.start as usize & (new_size - 1);
-            for src in [s1, s2] {
-                let contiguous = new_size - i;
-                if let Some(second_len) = src.len().checked_sub(contiguous) {
-                    new_buf[i..].copy_from_slice(&src[..contiguous]);
-                    new_buf[..second_len].copy_from_slice(&src[contiguous..]);
-                    i = second_len;
-                } else {
-                    new_buf[i..i + src.len()].copy_from_slice(src);
-                    i += src.len();
-                }
-            }
+            new_buf[..s1.len()].copy_from_slice(s1);
+            new_buf[s1.len()..data_len].copy_from_slice(s2);
         }
 
         self.buf = new_buf;
+        self.base = self.start;
     }
 }
 
@@ -592,30 +592,6 @@ mod tests {
         assert_eq!(&all, b"bcdefg");
     }
 
-    /// Regression test: a realloc while the data wraps the old ring *and*
-    /// `start` has wrapped an odd number of times. `start`'s index within the
-    /// new ring is then `old_index + old_size`, so the data still wraps in the
-    /// new ring and a naive single-shot copy runs off the end.
-    #[test]
-    fn ring_realloc_wrapped_odd_parity() {
-        let mut buf = RingBuf::new(8);
-        buf.extend(b"abcdefgh");
-        buf.advance_to(8);
-        buf.extend(b"ABCDEFGH");
-        buf.advance_to(11); // start=11: index 3, an odd number of wraps.
-        buf.extend(b"xyz"); // start=11, end=19, len=8 (full, and wrapped).
-        assert_eq!(buf.len(), 8);
-        assert_eq!(buf.available(), 0);
-
-        buf.extend(b"!"); // forces the realloc.
-        assert_eq!(buf.len(), 9);
-        let (s1, s2) = buf.split(11, 9).slices();
-        let mut all = Vec::new();
-        all.extend_from_slice(s1);
-        all.extend_from_slice(s2);
-        assert_eq!(&all, b"DEFGHxyz!");
-    }
-
     /// Forces a realloc from every reachable `(start position, data length)`
     /// state, covering all start indices and wrap parities.
     #[test]
@@ -625,19 +601,18 @@ mod tests {
             for len in 1..=CAP {
                 let mut buf = RingBuf::new(CAP);
 
-                // Churn `start` bytes through the ring without growing it, so
-                // `start` lands at the intended index and number of wraps.
-                let mut pos = 0u64;
-                while pos < start {
-                    let n = ((start - pos) as usize).min(CAP);
-                    buf.extend(&vec![0u8; n]);
-                    pos += n as u64;
+                // Churn `start` bytes through the ring without growing or
+                // emptying it, so `start` lands at the intended index and
+                // number of wraps. This leaves the first byte of `data`.
+                buf.extend(&[0]);
+                for pos in 1..=start {
+                    buf.extend(&[pos as u8]);
                     buf.advance_to(pos);
                 }
                 assert_eq!(buf.capacity(), CAP);
 
                 let data: Vec<u8> = (0..len).map(|i| (start as usize + i) as u8).collect();
-                buf.extend(&data);
+                buf.extend(&data[1..]);
                 let more: Vec<u8> = (0..CAP).map(|i| (i as u8) | 0x80).collect();
                 buf.extend(&more); // forces the realloc
                 assert!(buf.capacity() > CAP, "start={start} len={len}");
@@ -692,16 +667,9 @@ mod tests {
         buf.advance_end(7);
         buf.advance_to(buf.end()); // consume all data; buffer is now empty
 
-        // end is at index 7. Requesting more bytes than the remaining
-        // space (8 - 7 = 1) must still work because the buffer is empty
-        // and the whole ring is available.
+        // end was at index 7, but an empty ring starts over at index 0.
         let (s1, s2) = buf.spare_capacity(5);
-        assert!(
-            s1.len() + s2.len() >= 5,
-            "s1.len()={}, s2.len()={}",
-            s1.len(),
-            s2.len(),
-        );
+        assert_eq!((s1.len(), s2.len()), (8, 0));
     }
 
     // -----------------------------------------------------------------------
@@ -819,7 +787,8 @@ mod tests {
                     *b = (pos + (mid + i) as u64) as u8;
                 }
                 buf.advance_end(READ);
-                buf.advance_unparsed(buf.end());
+                // Leave a byte, or the ring would start over at index 0.
+                buf.advance_unparsed(buf.end() - 1);
                 if round == mark_round {
                     mark_pos = pos;
                     mark = Some(buf.add_mark_at(pos));

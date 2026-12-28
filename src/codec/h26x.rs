@@ -439,9 +439,9 @@ mod tests {
     fn pieces_reader_wrap() {
         let mut buf = MarkBuf::new(8);
         assert_eq!(buf.capacity(), 8);
-        buf.extend(b"junkjk");
+        buf.extend(b"junkjk\x01\x00");
         buf.advance_unparsed(6);
-        buf.extend(b"\x01\x00\x00\x03\x01\x02\x03\x04"); // reclaims; occupies [6, 14).
+        buf.extend(b"\x00\x03\x01\x02\x03\x04"); // reclaims; occupies [6, 14).
         buf.advance_unparsed(14);
         assert_eq!(
             buf.split(6, 3).slices(),
