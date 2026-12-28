@@ -1958,6 +1958,168 @@ mod tests {
         assert_eq!(h.0, [false, false, true, true]);
     }
 
+    /// As `is_usable_missing_prefix`, for H.265.
+    #[test]
+    #[cfg(feature = "h265")]
+    fn is_usable_missing_prefix_h265() {
+        /// Records `(is_usable at start, is_usable at end)` per frame.
+        #[derive(Default)]
+        struct H(Vec<(bool, bool)>, Option<bool>);
+        impl AudioHandler<crate::PacketContext> for H {}
+        impl MessageHandler<crate::PacketContext> for H {}
+        impl VideoHandler<crate::PacketContext> for H {
+            fn frame_start(
+                &mut self,
+                fs: &mut VideoFrameStart<'_, crate::PacketContext>,
+            ) -> Accumulate {
+                self.1 = Some(fs.is_usable());
+                Accumulate::No
+            }
+            fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, crate::PacketContext>) {
+                self.0.push((self.1.take().unwrap(), fe.is_usable()));
+            }
+        }
+
+        crate::testutil::init_logging();
+        let mut d = Depacketizer::new(
+            &PayloadFormat::new("video", "h265", 90_000).with_fmtp(
+                "sprop-vps=QAEMAf//AWAAAAMAsAAAAwAAAwBarAwAAAMABAAAAwAyqA==;\
+             sprop-sps=QgEBAWAAAAMAsAAAAwAAAwBaoAWCAeFja5JFL83BQYFBAAADAAEAAAMADKE=;\
+             sprop-pps=RAHA8saNA7NA"
+                    .to_owned(),
+            ),
+        )
+        .unwrap();
+        let mut buf = MarkBuf::new(65536);
+        let mut h = H::default();
+        let mut push = |seq: u16, ts: i64, loss: u16, payload: &[u8], h: &mut H| {
+            let meta = crate::rtp::ReceivedPacketMeta {
+                ctx: crate::PacketContext::dummy(),
+                payload_type: 96,
+                timestamp: crate::Timestamp::new(ts, NonZeroU32::new(90_000).unwrap(), 0).unwrap(),
+                ssrc: 0,
+                sequence_number: seq,
+                mark: true,
+                continuity: crate::rtp::Continuity::from_loss(loss),
+                extensions: Default::default(),
+            };
+            let pos = buf.end();
+            buf.extend(payload);
+            buf.advance_unparsed(buf.end());
+            d.push(
+                &ReceivedPacketRef::new(meta, &buf, pos, payload.len() as u16),
+                h,
+            );
+        };
+
+        // As in `is_usable_rasl`. The partial CRA's slice segment has
+        // `first_slice_segment_in_pic_flag` 0.
+        const CRA: &[u8] = b"\x2a\x01\xac\x00\x01\xe0cra";
+        const PARTIAL_CRA: &[u8] = b"\x2a\x01\x2c\x00\x01\xe0cra, missing first slice";
+        const TRAIL: &[u8] = b"\x02\x01\xd8\x00\x03\xc0trail";
+        push(0, 0, 0, CRA, &mut h);
+        push(1, 1, 0, TRAIL, &mut h);
+        push(3, 2, 1, PARTIAL_CRA, &mut h);
+        push(4, 3, 0, TRAIL, &mut h);
+        push(6, 4, 1, CRA, &mut h);
+        push(7, 5, 0, TRAIL, &mut h);
+        assert_eq!(
+            h.0,
+            [
+                (true, true),
+                (true, true),
+                (false, false),
+                (false, false),
+                (true, true),
+                (true, true),
+            ]
+        );
+    }
+
+    /// As `is_usable_rasl`, with the RASL picture's frame starting while its
+    /// NAL is still in progress.
+    #[test]
+    #[cfg(feature = "h265")]
+    fn is_usable_streaming_rasl() {
+        /// Records `(is_usable at start, is_usable at end)` per frame.
+        #[derive(Default)]
+        struct H(Vec<(bool, bool)>, Option<bool>);
+        impl AudioHandler<crate::PacketContext> for H {}
+        impl MessageHandler<crate::PacketContext> for H {}
+        impl VideoHandler<crate::PacketContext> for H {
+            fn frame_start(
+                &mut self,
+                fs: &mut VideoFrameStart<'_, crate::PacketContext>,
+            ) -> Accumulate {
+                self.1 = Some(fs.is_usable());
+                Accumulate::No
+            }
+            fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, crate::PacketContext>) {
+                self.0.push((self.1.take().unwrap(), fe.is_usable()));
+            }
+        }
+
+        crate::testutil::init_logging();
+        let mut d = Depacketizer::new(
+            &PayloadFormat::new("video", "h265", 90_000).with_fmtp(
+                "sprop-vps=QAEMAf//AWAAAAMAsAAAAwAAAwBarAwAAAMABAAAAwAyqA==;\
+             sprop-sps=QgEBAWAAAAMAsAAAAwAAAwBaoAWCAeFja5JFL83BQYFBAAADAAEAAAMADKE=;\
+             sprop-pps=RAHA8saNA7NA"
+                    .to_owned(),
+            ),
+        )
+        .unwrap();
+        let mut buf = MarkBuf::new(65536);
+        let mut h = H::default();
+        let mut push = |seq: u16, ts: i64, loss: u16, mark: bool, payload: &[u8], h: &mut H| {
+            let meta = crate::rtp::ReceivedPacketMeta {
+                ctx: crate::PacketContext::dummy(),
+                payload_type: 96,
+                timestamp: crate::Timestamp::new(ts, NonZeroU32::new(90_000).unwrap(), 0).unwrap(),
+                ssrc: 0,
+                sequence_number: seq,
+                mark,
+                continuity: crate::rtp::Continuity::from_loss(loss),
+                extensions: Default::default(),
+            };
+            let pos = buf.end();
+            buf.extend(payload);
+            buf.advance_unparsed(buf.end());
+            d.push(
+                &ReceivedPacketRef::new(meta, &buf, pos, payload.len() as u16),
+                h,
+            );
+        };
+
+        // As in `is_usable_rasl`, but the RASL picture is fragmented, so
+        // its frame starts while its NAL is in progress.
+        const CRA: &[u8] = b"\x2a\x01\xac\x00\x01\xe0cra";
+        const TRAIL: &[u8] = b"\x02\x01\xd8\x00\x03\xc0trail";
+        const RASL_START: &[u8] = b"\x62\x01\x88\xd8\x00\x03\xc0ra"; // FU of RASL_N.
+        const RASL_END: &[u8] = b"\x62\x01\x48sl";
+        push(0, 0, 0, true, CRA, &mut h); // decoding starts here.
+        push(1, 1, 0, true, TRAIL, &mut h);
+        push(2, 2, 0, true, CRA, &mut h); // reached cleanly.
+        push(3, 3, 0, false, RASL_START, &mut h);
+        push(4, 3, 0, true, RASL_END, &mut h);
+        push(6, 4, 1, true, TRAIL, &mut h); // after loss.
+        push(7, 5, 0, true, CRA, &mut h); // reached after loss.
+        push(8, 6, 0, false, RASL_START, &mut h);
+        push(9, 6, 0, true, RASL_END, &mut h);
+        assert_eq!(
+            h.0,
+            [
+                (true, true),
+                (true, true),
+                (true, true),
+                (true, true),
+                (false, false),
+                (true, true),
+                (false, false),
+            ]
+        );
+    }
+
     /// H.265 RASL pictures are decodable only if their IRAP picture is a CRA
     /// reached without loss, and not one that starts a sequence.
     #[test]
@@ -2351,6 +2513,39 @@ mod tests {
     /// its buffer. The buffer discards the frame's data rather than growing
     /// without bound, and the depacketizer abandons the frame rather than
     /// reading discarded data.
+    /// As `h264_evicted`, for H.265.
+    #[test]
+    #[cfg(feature = "h265")]
+    fn h265_evicted() {
+        crate::testutil::init_logging();
+        let mut d = Depacketizer::new(&PayloadFormat::new("video", "h265", 90_000)).unwrap();
+        let mut buf = MarkBuf::new(64);
+        buf.set_max_retained(256);
+        let mut h = Recorder::new(Accumulate::Yes);
+        // FU start and end of an IDR_W_RADL.
+        push(
+            &mut d,
+            &mut buf,
+            (0, 0, false, 0),
+            b"\x62\x01\x93start",
+            &mut h,
+        );
+        h.take();
+        for _ in 0..16 {
+            buf.extend(&[0u8; 32]);
+            buf.advance_unparsed(buf.end());
+        }
+        assert!(buf.capacity() <= 1024, "{}", buf.capacity());
+        push(
+            &mut d,
+            &mut buf,
+            (1, 0, true, 0),
+            b"\x62\x01\x53end",
+            &mut h,
+        );
+        assert_eq!(h.take(), vec![Event::Loss(LossReason::Evicted)]);
+    }
+
     #[test]
     #[cfg(feature = "h264")]
     fn h264_evicted() {

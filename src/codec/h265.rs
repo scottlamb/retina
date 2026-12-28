@@ -1258,6 +1258,72 @@ mod tests {
         assert!(!d.seen_inconsistent_fu_nal_hdr);
     }
 
+    /// Packets reordered by the RTP layer can arrive out of buffer order. The
+    /// pin position given with the first keeps the second's data pinned.
+    #[test]
+    fn out_of_buffer_order() {
+        init_logging();
+        let mut buf = MarkBuf::new(256);
+        let mut d = super::Depacketizer::new(
+            90_000,
+            Some(
+                "sprop-vps=QAEMAf//AWAAAAMAkAAAAwAAAwA/LAwAAgAAAwAoAAIAAgACgA==;\
+                 sprop-sps=QgEBAWAAAAMAkAAAAwAAAwA/oAUCAXFlLkkyS7I=;sprop-pps=RAHA8vAzJA==",
+            ),
+        )
+        .unwrap();
+        d.set_frame_format(crate::codec::FrameFormat {
+            parameter_set_insertion: crate::codec::ParameterSetInsertion::Never,
+            ..crate::codec::FrameFormat::TEST
+        });
+        let timestamp = crate::Timestamp::new(0, NonZeroU32::new(90_000).unwrap(), 0).unwrap();
+        let write = |buf: &mut MarkBuf, seq: u16, mark: bool, payload: &[u8]| {
+            let raw =
+                crate::rtp::build_raw_rtp(seq, 0, 96, 0, mark, payload.iter().copied()).unwrap();
+            let range = crate::rtp::PacketHeader::validate(&raw[..])
+                .unwrap()
+                .payload;
+            let pos = buf.end();
+            buf.extend(&raw);
+            buf.advance_unparsed(buf.end());
+            (pos + u64::from(range.start), range.end - range.start)
+        };
+
+        // An IDR_W_RADL in two fragments; the second is buffered first.
+        // The reorderer holds it meanwhile.
+        let (end_pos, end_len) = write(&mut buf, 1, true, b"\x62\x01\x53r");
+        let held = buf.add_mark_at(end_pos);
+        let (start_pos, start_len) = write(&mut buf, 0, false, b"\x62\x01\x93\xaeid");
+        for (seq, mark, pos, len) in [
+            (0, false, start_pos, start_len),
+            (1, true, end_pos, end_len),
+        ] {
+            let pkt = ReceivedPacketRef::new(
+                crate::rtp::ReceivedPacketMeta {
+                    ctx: PacketContext::dummy(),
+                    timestamp,
+                    payload_type: 96,
+                    sequence_number: seq,
+                    ssrc: 0,
+                    mark,
+                    continuity: crate::rtp::Continuity::from_loss(0),
+                    extensions: Default::default(),
+                },
+                &buf,
+                pos,
+                len,
+            )
+            .with_pin_pos(end_pos);
+            d.push_collect(&pkt);
+        }
+        drop(held);
+        let frame = match d.pull() {
+            Some(Ok(Item::Video(frame))) => frame,
+            o => panic!("{o:?}"),
+        };
+        assert_eq_hex!(frame.data(), b"\x00\x00\x00\x06\x26\x01\xaeidr");
+    }
+
     /// Tests that inline VPS/SPS/PPS NALs are stripped when `strip_inline_parameters` is true,
     /// and retained by default.
     ///
@@ -1444,6 +1510,13 @@ mod tests {
             }
             .write(&mut buf, payload.iter().copied());
             d.push_collect(&pkt);
+            if i == 2 {
+                // Not even retained: the slice is still the last NAL.
+                assert_eq!(
+                    d.analyzer.last_nal_hdr().map(|h| h.unit_type()),
+                    Some(super::nal::UnitType::IdrWRadl)
+                );
+            }
         }
         let frame = match d.pull() {
             Some(Ok(Item::Video(frame))) => frame,
@@ -2504,6 +2577,51 @@ mod packetizer_tests {
         assert_eq!(r.take(), [rec(true, false, b"\x4d\x0b\x80")]);
     }
 
+    /// As in H.264, filler data NALs are dropped, whole or in pieces.
+    #[test]
+    fn packetizer_filler_dropped() {
+        let mut p = packetizer(ParameterSetInsertion::Never);
+        let mut r = Recorder::default();
+        p.start_frame(frame(0, false), &mut r);
+        p.push_unit(Position::Complete, &[b"\x02\x01p"], &mut r);
+        p.push_unit(Position::Start, &[b"\x4c\x01\xff"], &mut r);
+        p.push_unit(Position::End, &[b"\xff\x80"], &mut r);
+        p.push_unit(Position::Complete, &[b"\x4c\x01\xff\x80"], &mut r);
+        p.end_frame(&mut r);
+        assert_eq!(r.take(), [rec(true, true, b"\x02\x01p")]);
+    }
+
+    /// As in H.264, an end of sequence NAL after `flush` carries the marker
+    /// bit, rather than a filler NAL.
+    #[test]
+    fn flush_end_of_sequence() {
+        let mut p = packetizer(ParameterSetInsertion::Never);
+        let mut r = Recorder::default();
+        p.start_frame(frame(0, false), &mut r);
+        p.push_unit(Position::Complete, &[b"\x02\x01p"], &mut r);
+        p.flush(&mut r);
+        p.push_unit(Position::Complete, &[b"\x48\x01"], &mut r);
+        p.flush(&mut r);
+        assert_eq!(r.take(), [rec(false, true, b"\x02\x01p")]);
+        p.end_frame(&mut r);
+        assert_eq!(r.take(), [rec(true, false, b"\x48\x01")]);
+    }
+
+    /// The filler after `flush` copies the VCL NAL's header, not a later
+    /// suffix SEI's.
+    #[test]
+    fn flush_after_suffix_sei() {
+        let mut p = packetizer(ParameterSetInsertion::Never);
+        let mut r = Recorder::default();
+        p.start_frame(frame(0, false), &mut r);
+        p.push_unit(Position::Complete, &[b"\x03\x0bp"], &mut r); // layer 33, TID plus 1 = 3
+        p.push_unit(Position::Complete, &[b"\x50\x01s"], &mut r); // SUFFIX_SEI_NUT
+        p.flush(&mut r);
+        r.take();
+        p.end_frame(&mut r);
+        assert_eq!(r.take(), [rec(true, false, b"\x4d\x0b\x80")]);
+    }
+
     /// The aggregation packet's header has the minimum layer ID and TID.
     #[test]
     fn aggregation_header() {
@@ -2521,6 +2639,18 @@ mod packetizer_tests {
                 b"\x60\x0a\x00\x03\x02\x0bp\x00\x03\x03\x02q"
             )]
         );
+    }
+
+    /// The aggregation packet header's F bit is set if either NAL's is; its
+    /// layer ID and TID are the minimum of either's.
+    #[test]
+    fn aggregation_header_fields() {
+        use crate::codec::h26x::packetizer::Codec as _;
+        let agg = PacketizeCodec::aggregation_header;
+        assert_eq!(agg([0x82, 0x01], [0x02, 0x01]), [0xe0, 0x01]);
+        assert_eq!(agg([0x82, 0x01], [0x82, 0x01]), [0xe0, 0x01]);
+        assert_eq!(agg([0x02, 0x01], [0x02, 0x03]), [0x60, 0x01]); // TID 0.
+        assert_eq!(agg([0x03, 0x09], [0x03, 0x0a]), [0x61, 0x09]); // layer 33.
     }
 
     /// Fragments are delivered as soon as they're known not to be last,
@@ -2694,6 +2824,40 @@ mod packetizer_tests {
             p.parameters().parameter_sets().collect::<Vec<_>>(),
             [&vps_b[..], &sps_b, &pps_b]
         );
+    }
+
+    /// In-band SPSs and PPSs which differ only in trailing data repeat the
+    /// current ones, so they don't drop a non-key frame; VPSs, which aren't
+    /// parsed, must match exactly.
+    #[test]
+    fn push_unit_trailing_data() {
+        let [vps, sps, pps] = parameter_sets();
+        let with_trailing = |nal: &[u8], trailing: &[u8]| [nal, trailing].concat();
+        let mut p = packetizer(ParameterSetInsertion::Never);
+        let original = p.parameters().clone();
+        let mut r = Recorder::default();
+        let mut push_frame = |ts, nals: &[&[u8]]| {
+            let slice = nals.last().unwrap();
+            p.start_frame(frame(ts, slice[0] >> 1 == 19), &mut r);
+            for nal in nals {
+                p.push_unit(Position::Complete, &[nal], &mut r);
+            }
+            p.end_frame(&mut r);
+            (p.parameters().clone(), r.take().len())
+        };
+        let idr = b"\x26\x01idr";
+        let trail = b"\x02\x01p";
+        let sps_t = with_trailing(&sps, b"\x04");
+        let pps_t = with_trailing(&pps, b"\x00\x00");
+        assert_eq!(push_frame(0, &[&vps, &sps_t, &pps_t, idr]).0, original);
+        assert_eq!(
+            push_frame(1, &[&sps_t, &pps_t, trail]),
+            (original.clone(), 1)
+        );
+        let mut vps_t = vps.clone();
+        *vps_t.last_mut().unwrap() |= 0b111; // garbage after the stop bit.
+        let (changed, _) = push_frame(2, &[&vps_t, idr]);
+        assert_eq!(changed.parameter_sets().next(), Some(&vps_t[..]));
     }
 
     /// As in the H.264 `throttle_fu_a`: congestion mid-fragment truncates the

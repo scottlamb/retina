@@ -1504,6 +1504,153 @@ fn to_bytes(hdr: nal::Header, len: u32, pieces: &[BufRange], buf: &MarkBuf) -> B
 #[cfg(test)]
 mod tests {
     use super::Analyzer;
+
+    /// Out-of-range POCs, as in a corrupt stream, don't panic.
+    #[test]
+    fn pic_refs_out_of_range() {
+        use super::nal::{Header, LongTermRef, ShortTermRefPicSet, SliceParams, SliceRefs};
+        let sp = SliceParams::for_test(16);
+        let hdr = Header::try_from([1 << 1, 1]).unwrap(); // TRAIL_R.
+        let st = || ShortTermRefPicSet::from_delta_pocs(&[(-9, true)], &[(9, true)]);
+        for cycle in [1 << 15, u32::MAX] {
+            let lt = [LongTermRef {
+                poc_lsb: 0,
+                used: true,
+                delta_poc_msb_cycle: Some(cycle),
+            }];
+            let max_msb = i32::MAX - 0xffff;
+            for (lsb, prev) in [
+                (0, 0),
+                (0xffff, 0),
+                (0, i32::MAX),             // msb is above the maximum.
+                (0xffff, max_msb),         // msb is `max_msb - 65536`.
+                (0xffff, max_msb + 40000), // poc is `i32::MAX`.
+                (0xffff, i32::MIN),        // msb is below the minimum.
+                (0, i32::MIN),
+            ] {
+                let refs = SliceRefs::for_test(lsb, st(), &lt);
+                let (r, tid0) = super::pic_refs(hdr, &refs, &sp, Some(prev), false);
+                let r = r.unwrap();
+                assert_eq!(tid0, Some(r.poc));
+                assert_eq!(r.poc as u32 & 0xffff, lsb);
+            }
+        }
+    }
+
+    /// POC derivation (H.265 section 8.3.1) and the reference picture set.
+    #[test]
+    fn pic_refs() {
+        use super::nal::{Header, LongTermRef, ShortTermRefPicSet, SliceParams, SliceRefs};
+        use crate::codec::deps::PocRef;
+        let sp = SliceParams::for_test(4); // MaxPicOrderCntLsb = 16.
+        let empty = || ShortTermRefPicSet::from_delta_pocs(&[], &[]);
+        let poc_after = |after_eos, unit_type: u8, tid_plus1: u8, lsb, prev| {
+            let hdr = Header::try_from([unit_type << 1, tid_plus1]).unwrap();
+            let refs = SliceRefs::for_test(lsb, empty(), &[]);
+            let starts = super::starts_sequence(hdr.unit_type(), after_eos);
+            let (r, tid0) = super::pic_refs(hdr, &refs, &sp, prev, starts);
+            let r = r.unwrap();
+            assert_eq!(r.len, 0);
+            (r.poc, tid0)
+        };
+        let poc =
+            |unit_type, tid_plus1, lsb, prev| poc_after(false, unit_type, tid_plus1, lsb, prev);
+        const TRAIL_N: u8 = 0;
+        const TRAIL_R: u8 = 1;
+        const RADL_R: u8 = 7;
+        const RASL_R: u8 = 9;
+        const BLA_W_LP: u8 = 16;
+        const IDR_W_RADL: u8 = 19;
+        const CRA: u8 = 21;
+        assert_eq!(poc(TRAIL_R, 1, 5, None), (5, Some(5)));
+
+        // prevTid0Pic's POC 37: lsb 5, msb 32.
+        for (lsb, want) in [(3, 35), (5, 37), (13, 45), (14, 30), (15, 31)] {
+            assert_eq!(poc(TRAIL_R, 1, lsb, Some(37)).0, want, "{lsb}");
+        }
+
+        // prevTid0Pic's POC 44: lsb 12, msb 32.
+        for (lsb, want) in [(4, 52), (5, 37), (11, 43), (12, 44), (14, 46)] {
+            assert_eq!(poc(TRAIL_R, 1, lsb, Some(44)).0, want, "{lsb}");
+        }
+
+        // prevTid0Pic's POC -3: lsb 13, msb -16.
+        assert_eq!(poc(TRAIL_R, 1, 2, Some(-3)).0, 2);
+
+        // IDR and BLA pictures restart the POC; CRA pictures don't, except
+        // after an end of sequence NAL unit.
+        assert_eq!(poc(IDR_W_RADL, 1, 0, Some(37)), (0, Some(0)));
+        assert_eq!(poc(BLA_W_LP, 1, 14, Some(37)), (14, Some(14)));
+        assert_eq!(poc(CRA, 1, 14, Some(37)), (30, Some(30)));
+        assert_eq!(poc_after(true, CRA, 1, 14, Some(37)), (14, Some(14)));
+
+        // Only temporal sub-layer 0 reference pictures other than RADL/RASL
+        // are prevTid0Pic candidates.
+        assert_eq!(poc(TRAIL_R, 2, 5, Some(37)), (37, None));
+        assert_eq!(poc(TRAIL_N, 1, 5, Some(37)), (37, None));
+        assert_eq!(poc(RADL_R, 1, 5, Some(37)), (37, None));
+        assert_eq!(poc(RASL_R, 1, 5, Some(37)), (37, None));
+
+        // The reference picture set.
+        let hdr = Header::try_from([TRAIL_R << 1, 1]).unwrap();
+        let st = ShortTermRefPicSet::from_delta_pocs(&[(-1, true), (-4, false)], &[(2, true)]);
+        let lt = [
+            LongTermRef {
+                poc_lsb: 9,
+                used: true,
+                delta_poc_msb_cycle: None,
+            },
+            LongTermRef {
+                poc_lsb: 3,
+                used: false,
+                delta_poc_msb_cycle: Some(2),
+            },
+        ];
+        let refs = SliceRefs::for_test(5, st, &lt);
+        let (r, _) = super::pic_refs(hdr, &refs, &sp, Some(37), false);
+        let r = r.unwrap();
+        let full = |poc, curr| PocRef {
+            poc,
+            lsb_mask: u32::MAX,
+            curr,
+        };
+        assert_eq!(r.poc, 37);
+        assert_eq!(
+            &r.rps[..usize::from(r.len)],
+            &[
+                full(36, true),
+                full(33, false),
+                full(39, true),
+                PocRef {
+                    poc: 9,
+                    lsb_mask: 15,
+                    curr: true,
+                },
+                full(37 - 2 * 16 - (5 - 3), false),
+            ]
+        );
+
+        // Overflowing the RPS, in short- or long-term pictures.
+        let s0: Vec<_> = (1..=16).map(|i| (-i, true)).collect();
+        let s0_15: Vec<_> = (1..=15).map(|i| (-i, true)).collect();
+        for (st, lt, ok) in [
+            (&s0[..], &lt[..0], true),
+            (&s0[..], &lt[..1], false),
+            (&s0_15[..], &lt[..1], true),
+            (&s0_15[..], &lt[..2], false),
+        ] {
+            let st = ShortTermRefPicSet::from_delta_pocs(st, &[]);
+            let refs = SliceRefs::for_test(5, st, lt);
+            let (r, _) = super::pic_refs(hdr, &refs, &sp, Some(37), false);
+            assert_eq!(
+                r.is_some(),
+                ok,
+                "{} {}",
+                refs.short_term.entries().count(),
+                lt.len()
+            );
+        }
+    }
     use crate::buf::MarkBuf;
     use crate::codec::h26x::NalAnalyzer as _;
     use crate::codec::{
@@ -2015,6 +2162,7 @@ mod tests {
                   ctx: u32,
                   nals: &[&[u8]]| {
             a.start_au(timestamp(i64::from(ctx) * 3000), ctx);
+            assert!(!a.is_idle());
             for nal in nals {
                 let pos = buf.end();
                 buf.extend(nal);
@@ -2026,6 +2174,35 @@ mod tests {
         };
         au(&mut a, &mut buf, &mut r, 0, &[&vps, &sps, &pps, IDR]);
         assert!(a.parameters().unwrap().rfc6381_codec().starts_with("hvc1."));
+
+        // Out-of-band parameters, and frame numbering from a given seq.
+        {
+            let params = a.parameters().unwrap().clone();
+            let mut a = Analyzer::<u32>::with_parameters(&params).unwrap();
+            assert_eq!(a.parameters(), Some(&params));
+            #[cfg(feature = "unstable-frame-deps")]
+            {
+                struct Seq(Option<u64>);
+                impl VideoHandler<u32> for Seq {
+                    fn frame_start(&mut self, _: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                        Accumulate::No
+                    }
+                    fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, u32>) {
+                        self.0 = Some(fe.deps().seq());
+                    }
+                }
+                a = a.with_first_seq(100);
+                let mut h = Seq(None);
+                a.start_au(timestamp(1_000_000), 400);
+                let pos = buf.end();
+                buf.extend(IDR);
+                buf.advance_unparsed(buf.end());
+                a.push_nal(&buf, pos, IDR.len()).unwrap();
+                a.finish_au(&buf, &400, &mut h);
+                assert_eq!(h.0, Some(101));
+            }
+            let _ = &mut a;
+        }
         au(&mut a, &mut buf, &mut r, 1, &[CRA]);
         au(&mut a, &mut buf, &mut r, 2, &[RASL]);
         a.discontinuity(&3, &mut r);
@@ -2047,6 +2224,63 @@ mod tests {
                 (7, false, true, len(TRAIL)),
             ]
         );
+
+        // Without accumulation, there's no complete frame, even when nothing
+        // was streamed before the access unit ended.
+        {
+            struct H(Option<bool>);
+            impl VideoHandler<u32> for H {
+                fn frame_start(&mut self, _: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                    Accumulate::No
+                }
+                fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, u32>) {
+                    self.0 = Some(fe.complete_frame(FrameFormat::MP4).is_some());
+                }
+            }
+            let mut h = H(None);
+            a.start_au(timestamp(600_000), 200);
+            let pos = buf.end();
+            buf.extend(IDR);
+            buf.advance_unparsed(buf.end());
+            a.push_nal(&buf, pos, IDR.len()).unwrap();
+            a.finish_au(&buf, &200, &mut h);
+            assert_eq!(h.0, Some(false));
+        }
+
+        // Extensions supplied through the trait reach the frame.
+        #[cfg(feature = "unstable-extensions")]
+        {
+            use crate::rtp::{AbsCaptureTime, Extensions};
+            struct H(Option<AbsCaptureTime>);
+            impl VideoHandler<u32> for H {
+                fn frame_start(&mut self, fs: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                    self.0 = fs.extensions().get::<AbsCaptureTime>().cloned();
+                    Accumulate::No
+                }
+            }
+            let t = AbsCaptureTime {
+                capture_time: crate::NtpTimestamp(1 << 32),
+                estimated_capture_clock_offset: None,
+            };
+            let mut h = H(None);
+            a.start_au(timestamp(300_000), 100);
+            crate::codec::h26x::NalAnalyzer::add_extensions(&mut a, &Extensions::default().with(t));
+            let pos = buf.end();
+            buf.extend(IDR);
+            buf.advance_unparsed(buf.end());
+            a.push_nal(&buf, pos, IDR.len()).unwrap();
+            a.finish_au(&buf, &100, &mut h);
+            assert_eq!(h.0, Some(t));
+        }
+
+        // A NAL unit must hold at least its two-byte header.
+        let mut a = Analyzer::<u32>::new();
+        a.start_au(timestamp(900_000), 300);
+        let pos = buf.end();
+        buf.extend(b"\x46\x01"); // AUD_NUT.
+        buf.advance_unparsed(buf.end());
+        assert!(a.push_nal(&buf, pos, 1).is_err());
+        a.push_nal(&buf, pos, 2).unwrap();
     }
 
     /// Reports access units whose first slice segment header shows they're
@@ -2119,6 +2353,18 @@ mod tests {
         assert_eq!(e.corrupt, [1, 2, 4]);
         au(5, &[IDR], &mut e);
         assert_eq!(e.ends, [0, 3, 5]);
+
+        // A parameter set whose key can't be parsed corrupts the access unit
+        // that consumes it: the same one before its first slice, or else the
+        // next.
+        const UNKEYED: &[u8] = b"\x44\x01"; // a PPS without even an id.
+        au(6, &[UNKEYED, TRAIL], &mut e);
+        assert_eq!((&e.ends[3..], &e.corrupt[3..]), (&[][..], &[6][..]));
+        au(7, &[TRAIL, UNKEYED], &mut e);
+        assert_eq!((&e.ends[3..], &e.corrupt[3..]), (&[7][..], &[6][..]));
+        au(8, &[TRAIL], &mut e);
+        assert_eq!((&e.ends[3..], &e.corrupt[3..]), (&[7][..], &[6, 8][..]));
+
         let sps_now = a.parameters().unwrap().parameter_sets().nth(1).unwrap();
         assert_eq!(sps_now, &sps_c[..]);
     }
@@ -2192,12 +2438,15 @@ mod tests {
 
         #[derive(Default)]
         struct Events {
+            starts: Vec<u32>,
+
             /// `(ctx, has_new_parameters)` of each frame.
             ends: Vec<(u32, bool)>,
             losses: Vec<(u32, LossReason)>,
         }
         impl VideoHandler<u32> for Events {
-            fn frame_start(&mut self, _: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+            fn frame_start(&mut self, fs: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                self.starts.push(*fs.ctx());
                 Accumulate::No
             }
             fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, u32>) {
@@ -2224,6 +2473,7 @@ mod tests {
         au(2, &[&sps_c, TRAIL], &mut e);
         au(3, &[TRAIL], &mut e);
         au(4, &[IDR], &mut e);
+        assert_eq!(e.starts, [0, 1, 4], "lost frames don't start");
         assert_eq!(e.ends, [(0, true), (1, false), (4, true)]);
         assert_eq!(
             e.losses,
@@ -2234,6 +2484,39 @@ mod tests {
         );
         let sps_now = a.parameters().unwrap().parameter_sets().nth(1).unwrap();
         assert_eq!(sps_now, &sps_c[..]);
+    }
+
+    /// Parameters lacking a VPS or PPS are missing, not corrupt.
+    #[test]
+    fn incomplete_parameters_are_missing() {
+        use base64::Engine as _;
+        let b64 = |s| base64::engine::general_purpose::STANDARD.decode(s).unwrap();
+        let vps = b64("QAEMAf//AWAAAAMAkAAAAwAAAwA/LAwAAgAAAwAoAAIAAgACgA==");
+        let sps = b64("QgEBAWAAAAMAkAAAAwAAAwA/oAUCAXFlLkkyS7I=");
+        let pps = b64("RAHA8vAzJA==");
+        const IDR: &[u8] = b"\x26\x01\xaeidr";
+        struct Losses(Vec<LossReason>);
+        impl VideoHandler<u32> for Losses {
+            fn frame_start(&mut self, _: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                panic!("no frame should start");
+            }
+            fn loss(&mut self, l: &Loss<'_, u32>) {
+                self.0.push(l.reason().clone());
+            }
+        }
+        for nals in [&[&vps[..], &sps, IDR], &[&sps[..], &pps, IDR]] {
+            let mut a = Analyzer::new();
+            let mut buf = MarkBuf::new(4096);
+            let mut l = Losses(Vec::new());
+            a.start_au(ts(), 0);
+            for nal in nals {
+                let pos = append_data(&mut buf, nal);
+                a.push_nal(&buf, pos, nal.len()).unwrap();
+                a.stream(&buf, &mut l);
+            }
+            a.finish_au(&buf, &0, &mut l);
+            assert_eq!(l.0, [LossReason::MissingParameters]);
+        }
     }
 
     /// A parameter set takes effect at the first slice that follows it,
@@ -2321,6 +2604,68 @@ mod tests {
         assert!(r.frames.is_empty());
         au(&mut a, &mut buf, &mut r, &[IDR]);
         assert_eq!(r.frames.pop().unwrap(), new(&sps_a));
+    }
+
+    /// An override survives a new parameter set which isn't active, but not
+    /// a change to the active ones.
+    #[test]
+    fn override_survives_inactive_set() {
+        use base64::Engine as _;
+        let b64 = |s| base64::engine::general_purpose::STANDARD.decode(s).unwrap();
+        let vps = b64("QAEMAf//AWAAAAMAkAAAAwAAAwA/LAwAAgAAAwAoAAIAAgACgA==");
+        let sps = b64("QgEBAWAAAAMAkAAAAwAAAwA/oAUCAXFlLkkyS7I=");
+        let pps = b64("RAHA8vAzJA==");
+        let mut sps_c = sps.clone();
+        sps_c[17] = 0x5a; // general_level_idc
+        // `pps` as id 1, referring to SPS 1, which doesn't exist.
+        const PPS_B: &[u8] = b"\x44\x01\x48\x0f\x2f\x03\x32\x40";
+        const IDR: &[u8] = b"\x26\x01\xaeidr";
+        let fix = VideoParameters::from_h265_parameter_sets([
+            &b64("QAEMAf//AWAAAAMAsAAAAwAAAwBarAwAAAMABAAAAwAyqA==")[..],
+            &b64("QgEBAWAAAAMAsAAAAwAAAwBaoAWCAeFja5JFL83BQYFBAAADAAEAAAMADKE=")[..],
+            &b64("RAHA8saNA7NA")[..],
+        ])
+        .unwrap();
+
+        /// Records each frame's `(has_new_parameters, parameters)`, overriding
+        /// the first frame's parameters with `fix`.
+        struct Recorder {
+            fix: Option<VideoParameters>,
+            frames: Vec<(bool, VideoParameters)>,
+        }
+        impl VideoHandler<u32> for Recorder {
+            fn frame_start(&mut self, fs: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                if let Some(fix) = self.fix.take() {
+                    fs.set_parameters(&fix).unwrap();
+                }
+                self.frames
+                    .push((fs.has_new_parameters(), fs.parameters().unwrap().clone()));
+                Accumulate::No
+            }
+        }
+
+        let mut buf = MarkBuf::new(256);
+        let mut a = Analyzer::new();
+        let mut r = Recorder {
+            fix: Some(fix.clone()),
+            frames: Vec::new(),
+        };
+        for p in [&vps, &sps, &pps] {
+            a.push_parameter_set(p).unwrap();
+        }
+        for nals in [&[IDR][..], &[PPS_B, IDR], &[&sps_c, IDR]] {
+            a.start_au(ts(), 0);
+            for nal in nals {
+                let pos = append_data(&mut buf, nal);
+                a.push_nal(&buf, pos, nal.len()).unwrap();
+            }
+            a.finish_au(&buf, &0, &mut r);
+        }
+        let changed = VideoParameters::from_h265_parameter_sets([&vps[..], &sps_c, &pps]).unwrap();
+        assert_eq!(
+            r.frames,
+            [(true, fix.clone()), (false, fix), (true, changed)]
+        );
     }
 
     /// Shows how data is delivered: nothing on `start_nal`/`extend_nal`/

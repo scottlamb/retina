@@ -958,6 +958,22 @@ impl SliceRefs {
     pub(crate) fn long_term(&self) -> &[LongTermRef] {
         &self.long_term[..to_usize(self.num_long_term)]
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        pic_order_cnt_lsb: u32,
+        short_term: ShortTermRefPicSet,
+        long_term: &[LongTermRef],
+    ) -> Self {
+        let mut out = Self {
+            pic_order_cnt_lsb,
+            short_term,
+            num_long_term: long_term.len() as u8,
+            long_term: [LongTermRef::default(); MAX_LONG_TERM_REF_PICS],
+        };
+        out.long_term[..long_term.len()].copy_from_slice(long_term);
+        out
+    }
 }
 
 /// An error parsing a slice segment header.
@@ -1067,6 +1083,18 @@ fn ceil_log2(n: usize) -> u32 {
 }
 
 impl SliceParams {
+    #[cfg(test)]
+    pub(crate) fn for_test(log2_max_pic_order_cnt_lsb: u8) -> Self {
+        Self {
+            separate_colour_plane_flag: false,
+            log2_max_pic_order_cnt_lsb,
+            short_term_ref_pic_sets: Vec::new(),
+            long_term_ref_pics_sps: None,
+            output_flag_present_flag: false,
+            num_extra_slice_header_bits: 0,
+        }
+    }
+
     pub(crate) fn new(sps: &Sps, pps: &Pps) -> Self {
         Self {
             separate_colour_plane_flag: sps.separate_colour_plane_flag,
@@ -1416,7 +1444,7 @@ impl ShortTermRefPicSet {
     }
 
     #[cfg(test)]
-    fn from_delta_pocs(s0: &[(i32, bool)], s1: &[(i32, bool)]) -> Self {
+    pub(crate) fn from_delta_pocs(s0: &[(i32, bool)], s1: &[(i32, bool)]) -> Self {
         debug_assert!(s0.len() + s1.len() <= MAX_SHORT_TERM_REF_PICS);
         let mut delta_poc = [0; MAX_SHORT_TERM_REF_PICS];
         let mut used = 0;
