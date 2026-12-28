@@ -1,3 +1,9 @@
+## unreleased
+
+*   H.265: don't end an access unit on a prefix SEI NAL with the RTP mark bit
+    set, matching the H.264 behavior. Fixes duplicate timestamps with the
+    TP-Link Tapo C560WS.
+
 ## `v0.4.22` (2026-11-11)
 
 *   bump MSRV to 1.96 (from 1.88).
