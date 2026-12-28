@@ -32,8 +32,8 @@ use super::VideoFrame;
 /// logging. In particular, it doesn't completely enforce verify compliance with
 /// H.265 section 7.4.2.4 "Order of NAL units and association to coded pictures,
 /// access units and coded video sequences". For compatibility with some broken
-/// cameras that change timestamps mid-AU, it does extend AUs if they end with
-/// parameter sets. See `can_end_au`.
+/// cameras that change timestamps or set the mark bit mid-AU, it does extend
+/// AUs if they end with parameter sets or prefix SEI. See `can_end_au`.
 ///
 /// Currently expects that the stream starts at an access unit boundary unless
 /// packet loss is indicated.
@@ -279,6 +279,7 @@ impl Depacketizer {
                                     last_nal_hdr
                                 );
                                 access_unit.timestamp.timestamp = meta.timestamp.timestamp;
+                                access_unit.same_ts_as_prev = false;
                                 access_unit
                             }
                         }
@@ -493,10 +494,7 @@ impl Depacketizer {
                 self.pending.push_back(Ok(frame));
                 DepacketizerInputState::PostMark { timestamp, loss: 0 }
             } else {
-                log::debug!(
-                    "Bogus mid-access unit timestamp change after {:?}",
-                    last_nal_hdr
-                );
+                log::debug!("Bogus mid-access unit mark on {:?}", last_nal_hdr);
                 access_unit.timestamp.timestamp = timestamp.timestamp;
                 DepacketizerInputState::PreMark(access_unit)
             }

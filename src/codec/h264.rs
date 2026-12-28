@@ -57,8 +57,8 @@ pub fn parameters_from_sps_and_pps(
 /// logging. In particular, it doesn't completely enforce/verify compliance with
 /// H.264 section 7.4.1.2.3 "Order of NAL units and coded pictures and
 /// association to access units". For compatibility with some broken cameras
-/// that change timestamps mid-AU, it does extend AUs if they end with parameter
-/// sets. See `can_end_au`.
+/// that change timestamps or set the mark bit mid-AU, it does extend AUs if
+/// they end with parameter sets or SEI. See `can_end_au`.
 ///
 /// Currently expects that the stream starts at an access unit boundary unless
 /// packet loss is indicated.
@@ -446,10 +446,12 @@ impl Depacketizer {
                                         n.hdr
                                     );
                                     access_unit.timestamp.timestamp = meta.timestamp.timestamp;
+                                    access_unit.same_ts_as_prev = false;
                                     access_unit
                                 }
                                 None => {
                                     access_unit.timestamp.timestamp = meta.timestamp.timestamp;
+                                    access_unit.same_ts_as_prev = false;
                                     access_unit
                                 }
                             }
