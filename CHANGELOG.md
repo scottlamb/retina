@@ -3,6 +3,9 @@
 *   H.265: don't end an access unit on a prefix SEI NAL with the RTP mark bit
     set, matching the H.264 behavior. Fixes duplicate timestamps with the
     TP-Link Tapo C560WS.
+*   fewer read syscalls with TCP on platforms that use epoll or kqueue: don't
+    follow each read with another that finds the socket empty, as `v0.4.20`
+    through `v0.4.22` did.
 
 ## `v0.4.22` (2026-11-11)
 

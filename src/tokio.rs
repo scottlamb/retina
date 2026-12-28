@@ -10,7 +10,7 @@ use futures::{Sink, Stream};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
 use url::Host;
 
@@ -54,33 +54,16 @@ enum Transport {
 }
 
 impl Transport {
-    /// Reads into `bufs`, returning the number of bytes read; 0 means EOF.
-    fn poll_read_vectored(
-        &mut self,
-        cx: &mut Context<'_>,
-        bufs: &mut [std::io::IoSliceMut<'_>],
-    ) -> Poll<std::io::Result<usize>> {
-        match self {
-            Transport::Tcp(s) => loop {
-                std::task::ready!(s.poll_read_ready(cx))?;
-                match s.try_read_vectored(bufs) {
-                    // Spurious readiness; re-register and wait.
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                    r => return Poll::Ready(r),
-                }
-            },
+    /// Reads into `buf`, returning the number of bytes read; 0 means EOF.
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+        // Unlike `try_read_vectored`, this doesn't need an extra read to see `WouldBlock`.
+        let mut buf = ReadBuf::new(buf);
+        std::task::ready!(match self {
+            Transport::Tcp(s) => Pin::new(s).poll_read(cx, &mut buf),
             #[cfg(test)]
-            Transport::Duplex(s) => {
-                // `DuplexStream` has no vectored read; fill the first nonempty
-                // slice. The caller loops for more.
-                let Some(buf) = bufs.iter_mut().find(|b| !b.is_empty()) else {
-                    return Poll::Ready(Ok(0));
-                };
-                let mut buf = tokio::io::ReadBuf::new(&mut buf[..]);
-                std::task::ready!(tokio::io::AsyncRead::poll_read(Pin::new(s), cx, &mut buf))?;
-                Poll::Ready(Ok(buf.filled().len()))
-            }
-        }
+            Transport::Duplex(s) => Pin::new(s).poll_read(cx, &mut buf),
+        })?;
+        Poll::Ready(Ok(buf.filled().len()))
     }
 }
 
@@ -509,14 +492,10 @@ impl Stream for Connection {
                 }
             }
 
-            // Need more data. Read from the stream into the ring buffer
-            // using vectored I/O to fill both halves of the ring.
-            let (first, second) = this.read_buf.spare_capacity(4096);
-            let mut bufs = [
-                std::io::IoSliceMut::new(first),
-                std::io::IoSliceMut::new(second),
-            ];
-            match this.stream.poll_read_vectored(cx, &mut bufs) {
+            // Need more data. Read from the stream into the first half of the
+            // ring's free space; the next iteration gets to the second half.
+            let (first, _) = this.read_buf.spare_capacity(4096);
+            match this.stream.poll_read(cx, first) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(0)) => {
                     // EOF. Try decode with eof=true.
