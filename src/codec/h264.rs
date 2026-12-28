@@ -2107,6 +2107,15 @@ mod tests {
             push_frame(&[&slice(idr, 2)]),
             (true, vec![sps1.clone(), pps2.clone()])
         );
+
+        // Back to SPS 0, with the switching slice in a FU-A whose first
+        // fragment ends before `pic_parameter_set_id`. (Its
+        // `first_mb_in_slice` is ue(127): seven zeros, a one, and seven
+        // bits.)
+        assert_eq!(
+            push_frame(&[&sps0, &pps0, &[0x7c, 0x85, 0x01], &[0x7c, 0x45, 0x01, 0xc0]]),
+            (true, want)
+        );
     }
 
     #[test]
@@ -3118,6 +3127,7 @@ mod tests {
             (&[non_idr][..], false),
             (&[rp0_sei, non_idr][..], true),
             (&[other_sei, rp0_sei, non_idr][..], true),
+            (&[rp0_sei, other_sei, non_idr][..], true),
             (&[rp2_sei, non_idr][..], false),
             (&[other_sei, non_idr][..], false),
         ] {
@@ -3522,6 +3532,8 @@ mod tests {
             b"\x1c\x4c\xff\x80",
             &mut h,
         );
+        // Not even retained: the slice is still the last NAL.
+        assert_eq!(d.analyzer.last_nal_hdr().map(u8::from), Some(0x65));
         push_events(&mut d, &mut buf, 3, 0, true, 0, b"\x0c\xff\x80", &mut h);
         assert_eq!(
             h.take(),
@@ -3540,6 +3552,112 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Builds a NAL unit from a header byte and RBSP syntax elements, adding
+    /// the stop bit and alignment.
+    struct NalBuilder(Vec<u8>, String);
+
+    impl NalBuilder {
+        fn new(hdr: u8) -> Self {
+            Self(vec![hdr], String::new())
+        }
+
+        /// Appends `n` bits of `v`.
+        fn u(mut self, n: usize, v: u32) -> Self {
+            self.1.push_str(&format!("{v:0n$b}"));
+            self
+        }
+
+        /// Appends an unsigned Exp-Golomb code.
+        fn ue(mut self, v: u32) -> Self {
+            let b = format!("{:b}", v + 1);
+            self.1.push_str(&"0".repeat(b.len() - 1));
+            self.1.push_str(&b);
+            self
+        }
+
+        fn build(mut self) -> Vec<u8> {
+            self.1.push('1'); // rbsp_stop_one_bit
+            while !self.1.len().is_multiple_of(8) {
+                self.1.push('0');
+            }
+            let bits = self.1.as_bytes();
+            self.0.extend(
+                bits.chunks(8)
+                    .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 2).unwrap()),
+            );
+            self.0
+        }
+    }
+
+    /// The STAP-A header's F bit is set if either NAL's is.
+    #[cfg(feature = "unstable-send")]
+    #[test]
+    fn aggregation_header_f_bit() {
+        use crate::codec::h26x::packetizer::Codec as _;
+        assert_eq!(PacketizeCodec::aggregation_header([0x81], [0x21]), [0xb8]);
+        assert_eq!(PacketizeCodec::aggregation_header([0x81], [0xc1]), [0xd8]);
+        assert_eq!(PacketizeCodec::aggregation_header([0x01], [0x61]), [0x78]);
+    }
+
+    /// Parameter set ids at and beyond their limits (H.264 sections 7.4.2.1.1
+    /// and 7.4.2.2).
+    #[test]
+    fn set_key_id_ranges() {
+        let sps = |id| nal_set_key(&NalBuilder::new(0x67).u(24, 0x4d002a).ue(id).build());
+        let pps = |id, sps_id| nal_set_key(&NalBuilder::new(0x68).ue(id).ue(sps_id).build());
+        let key = |kind, id, refers_to| Ok((SetKey { kind, id }, refers_to));
+        assert_eq!(sps(31), key(SetKind::Sps, 31, 0));
+        assert!(sps(32).is_err());
+        assert_eq!(pps(255, 31), key(SetKind::Pps, 255, 31));
+        assert!(pps(256, 0).is_err());
+        assert!(pps(0, 32).is_err());
+    }
+
+    /// Cropping is in chroma sample units: 2 luma samples horizontally for
+    /// 4:2:0 and 4:2:2, 2 vertically for 4:2:0 (H.264 equations 7-19 to 7-22).
+    #[test]
+    fn crop_units() {
+        let dims = |chroma_format_idc| {
+            // High profile, 2x2 macroblocks, cropped by 1 unit on each side.
+            let nal = NalBuilder::new(0x67)
+                .u(24, 0x64001e)
+                .ue(0) // seq_parameter_set_id
+                .ue(chroma_format_idc)
+                .ue(0) // bit_depth_luma_minus8
+                .ue(0) // bit_depth_chroma_minus8
+                .u(2, 0) // qpprime_y_zero_transform_bypass_flag, seq_scaling_matrix_present_flag
+                .ue(0) // log2_max_frame_num_minus4
+                .ue(0) // pic_order_cnt_type
+                .ue(0) // log2_max_pic_order_cnt_lsb_minus4
+                .ue(1) // max_num_ref_frames
+                .u(1, 0) // gaps_in_frame_num_value_allowed_flag
+                .ue(1) // pic_width_in_mbs_minus1
+                .ue(1) // pic_height_in_map_units_minus1
+                .u(3, 0b111) // frame_mbs_only_flag, direct_8x8_inference_flag, frame_cropping_flag
+                .ue(1)
+                .ue(1)
+                .ue(1)
+                .ue(1)
+                .u(1, 0) // vui_parameters_present_flag
+                .build();
+            let d =
+                InternalParameters::all_pixel_dimensions(&parse_sps(&nal).unwrap().sps).unwrap();
+            assert_eq!(d.coded, (32, 32));
+            d.display
+        };
+        assert_eq!(dims(0), (30, 30), "monochrome");
+        assert_eq!(dims(1), (28, 28), "4:2:0");
+        assert_eq!(dims(2), (28, 30), "4:2:2");
+    }
+
+    /// The shortest possible SPS: Baseline, one macroblock, no VUI. Its RBSP
+    /// is 5 bytes.
+    #[test]
+    fn parse_shortest_sps() {
+        let p = parse_sps(b"\x67\x42\x00\x1e\xfb\xc8").unwrap();
+        assert_eq!(p.sps.pic_width_in_mbs_minus1, 0);
     }
 
     /// Multi-slice pictures sent as single-NAL packets stream per packet;
@@ -4029,7 +4147,7 @@ mod packetizer_tests {
         let mut p = packetizer(ParameterSetInsertion::EachKeyFrame);
         let mut r = Recorder::default();
         p.start_frame(frame(0, true), &mut r);
-        p.push_unit(Position::Complete, &[b"\x06sei"], &mut r);
+        p.push_unit(Position::Complete, &[b"\x06s", b"ei"], &mut r);
         p.push_unit(Position::Complete, &[b"\x65", b"idr"], &mut r);
         assert_eq!(r.take(), []); // held until the frame's end.
         p.end_frame(&mut r);
@@ -4045,6 +4163,40 @@ mod packetizer_tests {
         p.push_unit(Position::Complete, &[b"\x41p"], &mut r);
         p.end_frame(&mut r);
         assert_eq!(r.take(), [rec(true, true, b"\x41p")]);
+    }
+
+    /// A STAP-A is used exactly when it fits the payload limit.
+    #[test]
+    fn stap_a_limit() {
+        let nals: [&[u8]; 3] = [b"\x06sei", b"\x06tum", b"\x65idr"];
+        let two_stap_a = || {
+            vec![
+                rec(false, true, &stap_a_of(0x18, &nals[..2])),
+                rec(true, false, nals[2]),
+            ]
+        };
+        for (limit, expected) in [
+            (19, vec![rec(true, true, &stap_a_of(0x78, &nals))]),
+            (18, two_stap_a()),
+            (13, two_stap_a()),
+            (
+                12,
+                vec![
+                    rec(false, true, nals[0]),
+                    rec(false, false, nals[1]),
+                    rec(true, false, nals[2]),
+                ],
+            ),
+        ] {
+            let mut p = packetizer(ParameterSetInsertion::Never);
+            let mut r = Recorder::new(limit);
+            p.start_frame(frame(0, true), &mut r);
+            for nal in nals {
+                p.push_unit(Position::Complete, &[nal], &mut r);
+            }
+            p.end_frame(&mut r);
+            assert_eq!(r.take(), expected, "limit={limit}");
+        }
     }
 
     /// Fragments are delivered as soon as they're known not to be last,
@@ -4124,6 +4276,26 @@ mod packetizer_tests {
         assert_eq!(r.take(), [rec(false, false, b"\x5c\x41efg")]);
         p.end_frame(&mut r);
         assert_eq!(r.take(), [rec(true, false, b"\x0c\x80")]);
+    }
+
+    /// `flush` delivers a truncated NAL marked, as it ends the frame; nothing
+    /// follows it.
+    #[test]
+    fn flush_truncated() {
+        let mut p = packetizer(ParameterSetInsertion::Never);
+        let mut r = Recorder::default();
+        p.start_frame(frame(0, false), &mut r);
+        p.push_unit(Position::Complete, &[b"\x41p"], &mut r);
+        r.congested = true;
+        p.push_unit(Position::Complete, &[b"\x41q"], &mut r);
+        p.flush(&mut r);
+        assert_eq!(
+            r.take(),
+            [rec(false, true, b"\x41p"), rec(true, false, b"\xc1")]
+        );
+        p.flush(&mut r);
+        p.end_frame(&mut r);
+        assert_eq!(r.take(), []);
     }
 
     /// `flush` holds an end of sequence NAL, which filler can't follow.
@@ -4261,6 +4433,16 @@ mod packetizer_tests {
         p.push_unit(Position::Start, &[b"\x41ab"], &mut r);
         r.congested = true;
         p.push_unit(Position::End, &[b"cdef"], &mut r);
+        p.end_frame(&mut r);
+        assert_eq!(r.take(), [rec(true, true, b"\xc1abc")]);
+
+        // Likewise when the buffered bytes fill the payload.
+        let mut p = packetizer(ParameterSetInsertion::Never);
+        let mut r = Recorder::new(4);
+        p.start_frame(frame(0, false), &mut r);
+        p.push_unit(Position::Start, &[b"\x41abc"], &mut r);
+        r.congested = true;
+        p.push_unit(Position::End, &[b"def"], &mut r);
         p.end_frame(&mut r);
         assert_eq!(r.take(), [rec(true, true, b"\xc1abc")]);
     }
@@ -4900,6 +5082,83 @@ mod packetizer_tests {
         p.push_unit(Position::Complete, &[b"\x41p"], &mut r);
         p.end_frame(&mut r);
         assert_eq!(r.take(), [rec(true, true, b"\x41p")]);
+    }
+
+    /// An unparsed set after a random access point's insertion point is
+    /// passed through once: where it was supplied if it's delivered there,
+    /// else at the next random access point's insertion point.
+    #[test]
+    fn late_unparsed_parameter_set() {
+        let unparsed = &b"\x67\x00"[..];
+        for insertion in [
+            ParameterSetInsertion::EachKeyFrame,
+            ParameterSetInsertion::Never,
+        ] {
+            let sets: &[&[u8]] = match insertion {
+                ParameterSetInsertion::Never => &[],
+                _ => &[SPS, PPS],
+            };
+            let mut p = packetizer(insertion);
+            let mut r = Recorder::default();
+            p.start_frame(frame(0, true), &mut r);
+            for nal in [b"\x06sei", unparsed, b"\x65idr"] {
+                p.push_unit(Position::Complete, &[nal], &mut r);
+            }
+            p.end_frame(&mut r);
+            let mut nals = sets.to_vec();
+            nals.push(b"\x06sei");
+            if !sets.is_empty() {
+                nals.push(unparsed);
+            }
+            nals.push(b"\x65idr");
+            assert_eq!(
+                r.take(),
+                [rec(true, true, &stap_a_of(0x78, &nals))],
+                "{insertion:?}"
+            );
+
+            p.start_frame(frame(1, true), &mut r);
+            p.push_unit(Position::Complete, &[b"\x65idr"], &mut r);
+            p.end_frame(&mut r);
+            let mut nals = sets.to_vec();
+            if sets.is_empty() {
+                nals.push(unparsed);
+            }
+            nals.push(b"\x65idr");
+            assert_eq!(
+                r.take(),
+                [rec(true, true, &stap_a_of(0x78, &nals))],
+                "{insertion:?}"
+            );
+        }
+    }
+
+    /// An in-band PPS alone keeps the current SPS active, even when the
+    /// current PPS's id differs from the SPS's.
+    #[test]
+    fn new_pps_keeps_active_sps() {
+        const PPS_1: &[u8] = b"\x68\x5b\x8f\x20"; // pps_id 1, sps_id 0.
+        let params = VideoParameters::from_h264_parameter_sets([SPS, PPS_1]).unwrap();
+        let mut p = Packetizer::new(
+            &params,
+            VideoPacketizerOptions::default()
+                .parameter_set_insertion(ParameterSetInsertion::EachKeyFrame),
+        )
+        .unwrap();
+        let mut r = Recorder::default();
+        p.start_frame(frame(0, true), &mut r);
+        for nal in [PPS, b"\x65idr"] {
+            p.push_unit(Position::Complete, &[nal], &mut r);
+        }
+        p.end_frame(&mut r);
+        assert_eq!(
+            r.take(),
+            [rec(
+                true,
+                true,
+                &stap_a_of(0x78, &[SPS, PPS, PPS_1, b"\x65idr"])
+            )]
+        );
     }
 
     /// In-band parameter sets in a random access point dropped for

@@ -1716,6 +1716,16 @@ mod tests {
         pos
     }
 
+    #[test]
+    #[should_panic(expected = "extend_nal without start_nal")]
+    fn extend_nal_without_start_nal() {
+        let mut buf = MarkBuf::new(64);
+        let mut a = Analyzer::<u32>::new();
+        a.start_au(ts(), 0);
+        let pos = append_data(&mut buf, b"x");
+        let _ = a.extend_nal(&buf, pos, 1);
+    }
+
     /// Exercises the public interface as a non-RTP transport (such as FLV)
     /// would: whole access units, out-of-band parameter sets supplied as NAL
     /// units, and a discontinuity.
@@ -1747,6 +1757,35 @@ mod tests {
                 .rfc6381_codec()
                 .starts_with("avc1.64001E")
         );
+
+        // Out-of-band parameters, and frame numbering from a given seq.
+        {
+            let params = a.parameters().unwrap().clone();
+            let mut a = Analyzer::<u32>::with_parameters(&params).unwrap();
+            assert_eq!(a.parameters(), Some(&params));
+            #[cfg(feature = "unstable-frame-deps")]
+            {
+                struct Seq(Option<u64>);
+                impl VideoHandler<u32> for Seq {
+                    fn frame_start(&mut self, _: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                        Accumulate::No
+                    }
+                    fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, u32>) {
+                        self.0 = Some(fe.deps().seq());
+                    }
+                }
+                a = a.with_first_seq(100);
+                let mut h = Seq(None);
+                a.start_au(timestamp(1_000_000), 400);
+                let pos = buf.end();
+                buf.extend(IDR);
+                buf.advance_unparsed(buf.end());
+                a.push_nal(&buf, pos, IDR.len()).unwrap();
+                a.finish_au(&buf, &400, &mut h);
+                assert_eq!(h.0, Some(101));
+            }
+            let _ = &mut a;
+        }
         au(&mut a, &mut buf, &mut r, 1, &[P]);
         a.discontinuity(&2, &mut r);
         au(&mut a, &mut buf, &mut r, 3, &[P]);
@@ -1765,6 +1804,7 @@ mod tests {
 
         // An invalid NAL header is rejected without disturbing the access unit.
         a.start_au(timestamp(15_000), 5);
+        assert!(!a.is_idle());
         let pos = append(&mut buf, b"\x80bad");
         assert!(a.push_nal(&buf, pos, 4).is_err());
         let pos = append(&mut buf, P);
@@ -1776,6 +1816,54 @@ mod tests {
         let frames = r.frames.len();
         au(&mut a, &mut buf, &mut r, 6, &[b"\x09\xf0"]);
         assert_eq!((r.frames.len(), r.losses), (frames, 1));
+
+        // Without accumulation, there's no complete frame, even when nothing
+        // was streamed before the access unit ended.
+        {
+            struct H(Option<bool>);
+            impl VideoHandler<u32> for H {
+                fn frame_start(&mut self, _: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                    Accumulate::No
+                }
+                fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, u32>) {
+                    self.0 = Some(fe.complete_frame(FrameFormat::MP4).is_some());
+                }
+            }
+            let mut h = H(None);
+            a.start_au(timestamp(600_000), 200);
+            let pos = buf.end();
+            buf.extend(IDR);
+            buf.advance_unparsed(buf.end());
+            a.push_nal(&buf, pos, IDR.len()).unwrap();
+            a.finish_au(&buf, &200, &mut h);
+            assert_eq!(h.0, Some(false));
+        }
+
+        // Extensions supplied through the trait reach the frame.
+        #[cfg(feature = "unstable-extensions")]
+        {
+            use crate::rtp::{AbsCaptureTime, Extensions};
+            struct H(Option<AbsCaptureTime>);
+            impl VideoHandler<u32> for H {
+                fn frame_start(&mut self, fs: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                    self.0 = fs.extensions().get::<AbsCaptureTime>().cloned();
+                    Accumulate::No
+                }
+            }
+            let t = AbsCaptureTime {
+                capture_time: crate::NtpTimestamp(1 << 32),
+                estimated_capture_clock_offset: None,
+            };
+            let mut h = H(None);
+            a.start_au(timestamp(300_000), 100);
+            crate::codec::h26x::NalAnalyzer::add_extensions(&mut a, &Extensions::default().with(t));
+            let pos = buf.end();
+            buf.extend(IDR);
+            buf.advance_unparsed(buf.end());
+            a.push_nal(&buf, pos, IDR.len()).unwrap();
+            a.finish_au(&buf, &100, &mut h);
+            assert_eq!(h.0, Some(t));
+        }
     }
 
     const SPS_A: &[u8] =
@@ -1907,8 +1995,9 @@ mod tests {
         assert_eq!(r.frames.pop().unwrap(), same(SPS_A));
 
         // A change before a non-RAP's first slice: lost until the next RAP,
-        // which presents it.
+        // which presents it. The lost frames don't start.
         param_au(&mut a, &mut buf, &mut r, &[SPS_C, P]);
+        assert_eq!(r.start, None);
         param_au(&mut a, &mut buf, &mut r, &[P]);
         assert!(r.frames.is_empty());
         assert_eq!(
@@ -1939,6 +2028,101 @@ mod tests {
         param_au(&mut a, &mut buf, &mut r, &[SPS_C, P]);
         assert_eq!(r.frames, [same(SPS_C), same(SPS_C)]);
         assert!(r.losses.is_empty());
+
+        // A mid-GOP change undone after the first slice loses only that
+        // frame.
+        r.frames.clear();
+        param_au(&mut a, &mut buf, &mut r, &[SPS_A, P, SPS_C]);
+        param_au(&mut a, &mut buf, &mut r, &[P]);
+        assert_eq!(r.losses, [LossReason::ParametersChangedMidGop]);
+        assert_eq!(r.frames, [same(SPS_C)]);
+
+        // Partly undone: the PPS change remains.
+        r.frames.clear();
+        r.losses.clear();
+        param_au(&mut a, &mut buf, &mut r, &[SPS_A, PPS, P, SPS_C]);
+        param_au(&mut a, &mut buf, &mut r, &[P]);
+        assert_eq!(
+            r.losses,
+            [
+                LossReason::ParametersChangedMidGop,
+                LossReason::ParametersChangedMidGop
+            ]
+        );
+        assert!(r.frames.is_empty());
+    }
+
+    /// Within an access unit, the last of several sets with a key wins; one
+    /// repeating the set in effect undoes only that key's change.
+    #[test]
+    fn repeated_keys_in_access_unit() {
+        /// `SPS_A` with yet another `level_idc`.
+        const SPS_D: &[u8] = b"\x67\x4d\x00\x29\x95\xa8\x1e\x00\x89\xf9\x61\x00\x00\x03\x00\x01\x00\x00\x03\x00\x32\x84";
+        let mut buf = MarkBuf::new(256);
+        let mut a = Analyzer::new();
+        let mut r = ParamRecorder::default();
+        let new = |sps: &[u8]| [(true, sps.to_vec()), (true, sps.to_vec())];
+        a.push_parameter_set(SPS_A).unwrap();
+        a.push_parameter_set(PPS_A).unwrap();
+        param_au(&mut a, &mut buf, &mut r, &[IDR]);
+        assert_eq!(r.frames.pop().unwrap(), new(SPS_A));
+        param_au(&mut a, &mut buf, &mut r, &[SPS_C, SPS_D, IDR]);
+        assert_eq!(r.frames.pop().unwrap(), new(SPS_D));
+        param_au(&mut a, &mut buf, &mut r, &[SPS_C, PPS, SPS_D, IDR]);
+        assert_eq!(r.frames.pop().unwrap(), new(SPS_D)); // new PPS.
+        assert_eq!(a.parameters().unwrap().parameter_sets().nth(1), Some(PPS));
+    }
+
+    /// Data after an SPS's stop bit doesn't make it a change; after a PPS's,
+    /// it does, as `more_rbsp_data()` sees it.
+    #[test]
+    fn trailing_data() {
+        /// `SPS_A` with garbage after its stop bit.
+        const SPS_A_TRAILING: &[u8] = b"\x67\x4d\x00\x2a\x95\xa8\x1e\x00\x89\xf9\x61\x00\x00\x03\x00\x01\x00\x00\x03\x00\x32\x87\x55";
+        /// `PPS_A` with data after its stop bit.
+        const PPS_A_TRAILING: &[u8] = b"\x68\xee\x3c\x81\x55";
+        let mut buf = MarkBuf::new(256);
+        let mut a = Analyzer::new();
+        let mut r = ParamRecorder::default();
+        let same = |sps: &[u8]| [(false, sps.to_vec()), (false, sps.to_vec())];
+        a.push_parameter_set(SPS_A).unwrap();
+        a.push_parameter_set(PPS_A).unwrap();
+        param_au(&mut a, &mut buf, &mut r, &[IDR]);
+        r.frames.clear();
+        param_au(&mut a, &mut buf, &mut r, &[SPS_A_TRAILING, P]);
+        assert_eq!(r.frames, [same(SPS_A)]);
+        assert!(r.losses.is_empty());
+        param_au(&mut a, &mut buf, &mut r, &[PPS_A_TRAILING, P]);
+        assert_eq!(r.frames, [same(SPS_A)]);
+        assert_eq!(r.losses.len(), 1);
+    }
+
+    /// A parameter set whose key can't be parsed corrupts the frame that
+    /// consumes it: the same one before its first slice, or else the next.
+    #[test]
+    fn unkeyed_parameter_set_is_corrupt() {
+        let mut buf = MarkBuf::new(256);
+        let mut a = Analyzer::new();
+        let mut r = ParamRecorder::default();
+        a.push_parameter_set(SPS_A).unwrap();
+        a.push_parameter_set(PPS_A).unwrap();
+        param_au(&mut a, &mut buf, &mut r, &[IDR]);
+        r.frames.clear();
+        param_au(&mut a, &mut buf, &mut r, &[b"\x67", P]);
+        assert!(r.frames.is_empty());
+        assert!(matches!(&r.losses[..], [LossReason::Corrupt(_)]));
+        param_au(&mut a, &mut buf, &mut r, &[P, b"\x68"]);
+        assert_eq!(r.frames.len(), 1);
+        param_au(&mut a, &mut buf, &mut r, &[P]);
+        assert_eq!(r.frames.len(), 1);
+        assert!(
+            matches!(
+                &r.losses[..],
+                [LossReason::Corrupt(_), LossReason::Corrupt(_)]
+            ),
+            "{:?}",
+            r.losses
+        );
     }
 
     /// An override set when a frame starts covers the whole frame, even if a
@@ -1964,6 +2148,58 @@ mod tests {
         );
     }
 
+    /// An override survives a new parameter set which isn't active.
+    #[test]
+    fn override_survives_inactive_set() {
+        /// `PPS_A` as id 1, referring to SPS 1, which doesn't exist.
+        const PPS_B: &[u8] = b"\x68\x4a\xe3\xc8";
+        let mut buf = MarkBuf::new(256);
+        let mut a = Analyzer::new();
+        let mut r = ParamRecorder {
+            fix: Some(VideoParameters::from_h264_parameter_sets([SPS, PPS]).unwrap()),
+            ..Default::default()
+        };
+        a.push_parameter_set(SPS_A).unwrap();
+        a.push_parameter_set(PPS_A).unwrap();
+        param_au(&mut a, &mut buf, &mut r, &[IDR]); // overridden.
+        r.fix = None;
+        param_au(&mut a, &mut buf, &mut r, &[PPS_B, IDR]);
+        let fixed = |new| [(new, SPS.to_vec()), (new, SPS.to_vec())];
+        assert_eq!(r.frames, [fixed(true), fixed(false)]);
+    }
+
+    /// A frame's disposability when it starts reflects its slices, not a
+    /// later non-VCL NAL in progress.
+    #[test]
+    fn disposable_with_parameter_set_in_progress() {
+        struct H(Vec<bool>);
+        impl VideoHandler<u32> for H {
+            fn frame_start(&mut self, fs: &mut VideoFrameStart<'_, u32>) -> Accumulate {
+                self.0.push(fs.is_disposable());
+                Accumulate::No
+            }
+            fn frame_end(&mut self, fe: &mut VideoFrameEnd<'_, u32>) {
+                self.0.push(fe.is_disposable());
+            }
+        }
+        const B: &[u8] = b"\x01\x9ab"; // a slice with nal_ref_idc 0.
+        let mut buf = MarkBuf::new(64);
+        let mut a = Analyzer::new();
+        let mut h = H(Vec::new());
+        a.push_parameter_set(SPS).unwrap();
+        a.push_parameter_set(PPS).unwrap();
+        a.start_au(ts(), 0);
+        let pos = append_data(&mut buf, B);
+        a.push_nal(&buf, pos, B.len()).unwrap();
+        a.start_nal(&SPS[..1], &buf, buf.end(), 0).unwrap();
+        a.stream(&buf, &mut h);
+        let pos = append_data(&mut buf, &SPS[1..]);
+        a.extend_nal(&buf, pos, SPS.len() - 1).unwrap();
+        a.finish_nal().unwrap();
+        a.finish_au(&buf, &0, &mut h);
+        assert_eq!(h.0, [true, true]);
+    }
+
     /// `PicOrderCntMsb` follows `pic_order_cnt_lsb` across wraparound in
     /// either direction.
     #[test]
@@ -1983,6 +2219,17 @@ mod tests {
         };
         assert_eq!(rp.msb(254), -256); // leading: -2 < 2.
         assert_eq!(rp.msb(6), 0);
+
+        // The boundaries: a difference of half the range wraps backward,
+        // but not forward.
+        assert_eq!(rp.msb(130), 0);
+        assert_eq!(rp.msb(131), -256);
+        let rp = RecoveryPointPoc {
+            prev_ref_lsb: 250,
+            ..rp
+        };
+        assert_eq!(rp.msb(122), 256);
+        assert_eq!(rp.msb(123), 0);
     }
 
     /// Shows how data is delivered: nothing on `start_nal`/`extend_nal`/
