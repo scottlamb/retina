@@ -1685,6 +1685,175 @@ mod tests {
         assert!(matches!(await_teardown_now(&group), Some(Ok(()))));
     }
 
+    /// A UDP session is retried on fresh connections even without the live555
+    /// bug, and isn't tracked as having TCP streams.
+    #[test]
+    fn teardown_udp_retries() {
+        let group = Arc::new(super::super::SessionGroup::default());
+        let t0 = Instant::now();
+        let mut core = new_core(SessionOptions::default().session_group(group.clone()));
+        core.describe(url()).unwrap();
+        respond(
+            &mut core,
+            msg::Method::DESCRIBE,
+            include_bytes!("testdata/hikvision_describe.txt"),
+        );
+        core.poll_event(t0).unwrap().unwrap();
+        core.setup(
+            0,
+            SetupTransport::Udp {
+                client_rtp_port: 54060,
+                options: Default::default(),
+            },
+        )
+        .unwrap();
+        respond(
+            &mut core,
+            msg::Method::SETUP,
+            include_bytes!("testdata/luckfox_rkipc_setup_udp.txt"),
+        );
+        core.poll_event(t0).unwrap().unwrap();
+        core.play(PlayOptions::default()).unwrap();
+        respond(
+            &mut core,
+            msg::Method::PLAY,
+            include_bytes!("testdata/hikvision_play.txt"),
+        );
+        assert!(matches!(
+            core.poll_event(t0),
+            Some(Ok(SessionEvent::Playing))
+        ));
+        let mut td = core.into_teardown(t0).unwrap();
+        assert!(matches!(td.poll(t0), TeardownAction::Io { .. }));
+        let l = group.inner.lock().unwrap();
+        assert_eq!(l.sessions.len(), 1);
+        assert!(!l.sessions[0].has_tcp);
+        drop(l);
+        td.handle_eof();
+        assert!(matches!(td.poll(t0), TeardownAction::Connect { .. }));
+    }
+
+    /// Tearing down a session which never sent `PLAY` doesn't count as a stale
+    /// playing session.
+    #[test]
+    fn teardown_before_play() {
+        let group = Arc::new(super::super::SessionGroup::default());
+        let t0 = Instant::now();
+        let mut core = new_core(SessionOptions::default().session_group(group.clone()));
+        core.describe(url()).unwrap();
+        respond(
+            &mut core,
+            msg::Method::DESCRIBE,
+            include_bytes!("testdata/reolink_describe.txt"),
+        );
+        core.poll_event(t0).unwrap().unwrap();
+        core.setup(0, SetupTransport::Tcp).unwrap();
+        respond(
+            &mut core,
+            msg::Method::SETUP,
+            include_bytes!("testdata/reolink_setup.txt"),
+        );
+        core.poll_event(t0).unwrap().unwrap();
+        let _td = core.into_teardown(t0).unwrap();
+        assert_eq!(group.inner.lock().unwrap().sessions.len(), 1);
+        assert_eq!(group.stale_sessions(t0).num_sessions, 0);
+    }
+
+    /// With an ONVIF backchannel, only the streams Retina receives count for
+    /// [`InitialTimestampPolicy`]: the server needn't send `rtptime` for the
+    /// backchannel.
+    ///
+    /// `setup` lists the streams to set up: 0 (video), 1 (audio) and 2 (the
+    /// backchannel). `rtp_info` is the `PLAY` response's `RTP-Info` header.
+    /// The result is the elapsed time of a video packet with timestamp 1090, or
+    /// the error.
+    #[cfg(feature = "unstable-send")]
+    fn backchannel_play(
+        setup: &[usize],
+        policy: InitialTimestampPolicy,
+        rtp_info: &str,
+    ) -> Result<i64, String> {
+        let mut core = new_core(SessionOptions::default().backchannel(true));
+        let t0 = Instant::now();
+        core.describe(Url::parse("rtsp://192.168.0.1/").unwrap())
+            .unwrap();
+        respond(
+            &mut core,
+            msg::Method::DESCRIBE,
+            include_bytes!("testdata/onvif_backchannel_describe.txt"),
+        );
+        core.poll_event(t0).unwrap().unwrap();
+        const SETUP: [&[u8]; 3] = [
+            b"RTSP/1.0 200 OK\r\nCSeq: 0\r\nSession: 12345678;timeout=60\r\n\
+              Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n",
+            b"RTSP/1.0 200 OK\r\nCSeq: 0\r\nSession: 12345678;timeout=60\r\n\
+              Transport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n",
+            b"RTSP/1.0 200 OK\r\nCSeq: 0\r\nSession: 12345678;timeout=60\r\n\
+              Transport: RTP/AVP/TCP;unicast;interleaved=4-5\r\n\r\n",
+        ];
+        for &i in setup {
+            core.setup(i, SetupTransport::Tcp).unwrap();
+            respond(&mut core, msg::Method::SETUP, SETUP[i]);
+            core.poll_event(t0).unwrap().unwrap();
+        }
+        core.play(PlayOptions::default().initial_timestamp(policy))
+            .unwrap();
+        let req = transmitted(&mut core);
+        let play = format!(
+            "RTSP/1.0 200 OK\r\nCSeq: {}\r\nSession: 12345678\r\nRTP-Info: {rtp_info}\r\n\r\n",
+            req.headers.get("CSeq").unwrap()
+        );
+        core.read_buf().extend(play.as_bytes());
+        match core.poll_event(t0).unwrap() {
+            Ok(SessionEvent::Playing) => {}
+            Ok(o) => panic!("unexpected event {o:?}"),
+            Err(e) => return Err(e.to_string()),
+        }
+        let mut data = Vec::new();
+        OwnedMessage::Data {
+            channel_id: 0,
+            body: Bytes::from_static(b"\x80\x1a\x41\xd4\x00\x00\x04\x42\xdc\xc4\xa0\xd8x"),
+        }
+        .write(&mut data)
+        .unwrap();
+        core.read_buf().extend(&data);
+        assert!(core.poll_item(t0).is_none());
+        match core.poll_item(t0 + Duration::from_secs(1)) {
+            Some(Ok(PlayingItem::Rtp(p))) => Ok(p.packet().meta.timestamp.elapsed()),
+            o => panic!("unexpected item: {o:#?}"),
+        }
+    }
+
+    #[cfg(feature = "unstable-send")]
+    #[test]
+    fn backchannel_timestamp_policy() {
+        const BOTH: &str = "url=rtsp://192.168.0.1/video;rtptime=1000,\
+                            url=rtsp://192.168.0.1/audio;rtptime=2000";
+        const VIDEO: &str = "url=rtsp://192.168.0.1/video;rtptime=1000";
+        // As MediaMTX sends.
+        const NONE: &str = "url=rtsp://192.168.0.1/video,url=rtsp://192.168.0.1/audio";
+        use InitialTimestampPolicy::{Default, Ignore, Permissive, Require};
+        const ALL: &[usize] = &[0, 1, 2];
+        for policy in [Default, Permissive] {
+            assert_eq!(backchannel_play(ALL, policy, BOTH), Ok(90), "{policy}");
+            assert_eq!(backchannel_play(ALL, policy, VIDEO), Ok(0), "{policy}");
+            assert_eq!(backchannel_play(ALL, policy, NONE), Ok(0), "{policy}");
+        }
+        assert_eq!(backchannel_play(ALL, Ignore, BOTH), Ok(0));
+        assert_eq!(backchannel_play(ALL, Require, BOTH), Ok(90));
+        for rtp_info in [VIDEO, NONE] {
+            let e = backchannel_play(ALL, Require, rtp_info).unwrap_err();
+            assert!(e.contains("Expected rtptime"), "{e}");
+        }
+
+        // With one stream received, `rtptime` is neither required nor used.
+        const ONE: &[usize] = &[0, 2];
+        for policy in [Default, Permissive, Ignore, Require] {
+            assert_eq!(backchannel_play(ONE, policy, VIDEO), Ok(0), "{policy}");
+            assert_eq!(backchannel_play(ONE, policy, NONE), Ok(0), "{policy}");
+        }
+    }
+
     /// Retries stop at the session's expiration, when the group forgets it.
     #[test]
     fn teardown_expires() {
@@ -1767,6 +1936,7 @@ mod tests {
         ));
         assert_eq!(core.streams().len(), 2);
         assert!(core.sdp().starts_with(b"v=0"));
+        assert!(core.tool().unwrap().has_live555_tcp_bug());
 
         core.setup(0, SetupTransport::Tcp).unwrap();
         let req = respond(
@@ -1833,6 +2003,8 @@ mod tests {
         // The `TEARDOWN` stops playing and ignores interleaved data.
         core.teardown().unwrap();
         assert!(!core.is_playing());
+        assert!(core.sdp().starts_with(b"v=0"));
+        assert_eq!(core.streams().len(), 2);
         core.read_buf().extend(&data);
         let req = respond(
             &mut core,
@@ -1942,6 +2114,23 @@ mod tests {
         assert!(matches!(*e.0, ErrorInt::InvalidArgument(_)), "{e}");
         assert_eq!(core.queued_len(), 0);
 
+        // `queued_len` counts both slices once the queue wraps.
+        let mut queued = 0;
+        for i in 0.. {
+            assert!(i < 1000, "queue never wrapped");
+            core.queue_rtp(2, &sender.packet(ts(i), false, &[&[0; 50]]))
+                .unwrap();
+            queued += 4 + 12 + 50;
+            let n = core.transmit_buf().0.len().min(30);
+            core.advance_transmit(n);
+            queued -= n;
+            assert_eq!(core.queued_len(), queued);
+            if !core.transmit_buf().1.is_empty() {
+                break;
+            }
+        }
+        core.advance_transmit(queued);
+
         core.teardown().unwrap();
         let req = respond(
             &mut core,
@@ -2022,6 +2211,49 @@ mod tests {
         let t = core.poll_transmit_udp().unwrap();
         assert_eq!((t.stream_i, t.channel_type), (1, ChannelType::Rtcp));
         assert!(core.poll_transmit_udp().is_none());
+        assert!(!core.is_udp(1), "not until playing");
+
+        core.play(PlayOptions::default()).unwrap();
+        respond(
+            &mut core,
+            msg::Method::PLAY,
+            b"RTSP/1.0 200 OK\r\nCSeq: 0\r\nSession: 12345678\r\n\r\n",
+        );
+        assert!(matches!(
+            core.poll_event(t0),
+            Some(Ok(SessionEvent::Playing))
+        ));
+        assert!(!core.is_udp(0));
+        assert!(core.is_udp(1));
+
+        // A datagram written to the stream's buffer comes out as an item.
+        let pkt = b"\x80\x61\x00\x01\x00\x00\x00\x00\x22\x34\x56\x85hello";
+        let buf = core.udp_buf(1);
+        let (s1, _) = buf.spare_capacity(pkt.len());
+        s1[..pkt.len()].copy_from_slice(pkt);
+        core.udp_received(1, ChannelType::Rtp, pkt.len() as u16, t0);
+
+        // Without an `RTP-Info` seq, the first packet waits for the reorder
+        // buffer's `max_delay`.
+        assert!(core.poll_item(t0).is_none());
+        let t1 = core.poll_timeout().unwrap();
+        assert!(t1 > t0);
+        match core.poll_item(t1) {
+            Some(Ok(PlayingItem::Rtp(p))) => {
+                assert_eq!(p.stream_id(), 1);
+                assert_eq!(p.packet().payload().to_vec(), b"hello");
+            }
+            o => panic!("unexpected item: {o:#?}"),
+        }
+        assert!(core.poll_item(t1).is_none());
+
+        // A keepalive goes out when due.
+        let (a, _) = core.transmit_buf();
+        assert!(a.is_empty());
+        let due = core.poll_timeout().unwrap();
+        core.handle_timeout(due).unwrap();
+        let req = transmitted(&mut core);
+        assert_eq!(req.headers.get("Session").unwrap().to_string(), "12345678");
     }
 
     #[test]
@@ -2037,7 +2269,9 @@ mod tests {
         let mut core = new_core(SessionOptions::default());
         core.describe(url()).unwrap();
         core.read_buf().extend(b"RTSP/1.0 200 OK\r\n");
+        assert!(!core.is_closed());
         core.handle_eof();
+        assert!(core.is_closed());
         let Some(Err(e)) = core.poll_event(Instant::now()) else {
             panic!("expected error");
         };

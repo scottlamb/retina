@@ -280,4 +280,82 @@ mod tests {
             .unwrap();
         assert_eq!(pkt.rtp_timestamp().unwrap().timestamp(), 1_000_000);
     }
+
+    /// Over TCP, the first packet from an unselected source, or an RTCP
+    /// sender report from an unknown SSRC under
+    /// `UnknownRtcpSsrcPolicy::AbortSession`, notes a presumed live555 stale
+    /// session in the session group. Nothing else does.
+    #[test]
+    fn notes_stale_live555_session() {
+        use crate::client::SessionGroup;
+        use crate::{PacketContextInner, RtspMessageContext, TcpStreamContext};
+        use std::sync::Arc;
+
+        let tcp_stream = StreamContext(StreamContextInner::Tcp(TcpStreamContext {
+            rtp_channel_id: 0,
+        }));
+        let tcp_pkt = PacketContext(PacketContextInner::Tcp {
+            msg_ctx: RtspMessageContext::dummy(),
+        });
+        let receiver = Receiver::<()>::new(
+            [96].into_iter().collect(),
+            NonZeroU32::new(90_000).unwrap(),
+            ReceiverOptions::default().ssrc(0x110),
+        );
+        let raw = crate::rtp::build_raw_rtp(1, 0, 96, 0x111, false, [0]).unwrap();
+        let header = PacketHeader::validate(&raw[..]).unwrap().header;
+        let now = Instant::now();
+        let new_conn = || {
+            let group = Arc::new(SessionGroup::default());
+            let conn = ConnCore::new(
+                ConnectionContext::dummy(),
+                SessionOptions::default().session_group(group.clone()),
+            );
+            (group, conn)
+        };
+        let stale = |group: &SessionGroup| group.stale_sessions(now).num_sessions;
+
+        let (group, conn) = new_conn();
+        let mut policy = StreamPolicy::new(UnknownRtcpSsrcPolicy::Default);
+        let mut push = |stream_ctx, pkt_ctx, pushed| {
+            policy.pushed(
+                &receiver, &conn, stream_ctx, pkt_ctx, 0, &header, pushed, now,
+            )
+        };
+        let dummy = (&StreamContext::dummy(), &PacketContext::dummy());
+        push(dummy.0, dummy.1, Pushed::Unselected { first: true });
+        push(&tcp_stream, &tcp_pkt, Pushed::Unselected { first: false });
+        push(&tcp_stream, &tcp_pkt, Pushed::Filtered);
+        push(&tcp_stream, &tcp_pkt, Pushed::Stray);
+        assert_eq!(stale(&group), 0);
+        push(&tcp_stream, &tcp_pkt, Pushed::Unselected { first: true });
+        assert_eq!(stale(&group), 1);
+
+        let mut receiver = receiver;
+        let mut rtcp = |policy, stream_ctx, pkt_ctx| {
+            let (group, conn) = new_conn();
+            let r = StreamPolicy::new(policy).rtcp(
+                &mut receiver,
+                &conn,
+                stream_ctx,
+                pkt_ctx,
+                0,
+                sender_report(0x111),
+                now,
+            );
+            (r.is_err(), stale(&group))
+        };
+        assert_eq!(
+            rtcp(UnknownRtcpSsrcPolicy::AbortSession, &tcp_stream, &tcp_pkt),
+            (true, 1)
+        );
+        assert_eq!(
+            rtcp(UnknownRtcpSsrcPolicy::AbortSession, dummy.0, dummy.1),
+            (true, 0)
+        );
+        assert_eq!(
+            rtcp(UnknownRtcpSsrcPolicy::DropPackets, &tcp_stream, &tcp_pkt),
+            (false, 0)
+        );
+    }
 }
