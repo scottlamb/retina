@@ -1,11 +1,17 @@
-## unreleased
+## `v0.4.23` (2026-12-28)
 
 *   H.265: don't end an access unit on a prefix SEI NAL with the RTP mark bit
     set, matching the H.264 behavior. Fixes duplicate timestamps with the
-    TP-Link Tapo C560WS.
+    TP-Link Tapo C560WS. Thanks to
+    [@ithril-dev](https://github.com/ithril-dev) in
+    [#178](https://github.com/scottlamb/retina/pull/178).
+*   H.265: fix parsing of an SPS with temporal sub-layers whose profile and
+    level flags differ. Such an SPS could be rejected or misparsed.
 *   fewer read syscalls with TCP on platforms that use epoll or kqueue: don't
     follow each read with another that finds the socket empty, as `v0.4.20`
-    through `v0.4.22` did.
+    through `v0.4.22` did. Thanks to
+    [@karapetyansa](https://github.com/karapetyansa) in
+    [#176](https://github.com/scottlamb/retina/pull/176).
 
 ## `v0.4.22` (2026-11-11)
 
