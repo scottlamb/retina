@@ -150,6 +150,7 @@ impl RingBuf {
     /// call [`advance_end`](Self::advance_end) to mark them as valid.
     ///
     /// Ensures at least `reserve` bytes of free space (growing if needed).
+    /// If `reserve > 0`, the first slice is non-empty.
     pub fn spare_capacity(&mut self, reserve: usize) -> (&mut [u8], &mut [u8]) {
         self.reserve(reserve);
         if self.len() == self.buf.len() {
@@ -447,8 +448,9 @@ impl MarkBuf {
     /// Returns the free space as up to two mutable slices.
     ///
     /// Ensures at least `reserve` bytes of free space (reclaiming behind
-    /// the oldest mark/unparsed position and growing if needed). After
-    /// writing into these slices, call [`advance_end`](Self::advance_end).
+    /// the oldest mark/unparsed position and growing if needed). If
+    /// `reserve > 0`, the first slice is non-empty. After writing into these
+    /// slices, call [`advance_end`](Self::advance_end).
     pub fn spare_capacity(&mut self, reserve: usize) -> (&mut [u8], &mut [u8]) {
         self.reclaim();
         self.ring.spare_capacity(reserve)

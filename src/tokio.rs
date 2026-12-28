@@ -495,6 +495,7 @@ impl Stream for Connection {
             // Need more data. Read from the stream into the first half of the
             // ring's free space; the next iteration gets to the second half.
             let (first, _) = this.read_buf.spare_capacity(4096);
+            debug_assert!(!first.is_empty(), "empty read would look like EOF");
             match this.stream.poll_read(cx, first) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(0)) => {
