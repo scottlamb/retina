@@ -1025,10 +1025,35 @@ mod tests {
         t.delivered(&pre);
         assert!(t.can_use(&idr));
         t.delivered(&idr);
+        assert!(!t.can_use(&idr), "already delivered");
         assert!(t.can_use(&p));
         // Skip p; b and p2 aren't decodable.
         assert!(!t.can_use(&b));
         assert!(!t.can_use(&p2));
+    }
+
+    /// `rap_seq` and `temporal_id` pass through; a frame before the first
+    /// random access point reaches before it.
+    #[test]
+    fn accessors() {
+        let mut s = DepsState::default();
+        let pre = s.end(&FrameFacts {
+            temporal_id: 2,
+            ..facts(false, false)
+        });
+        assert_eq!((pre.rap_seq(), pre.temporal_id()), (0, 2));
+        assert!(pre.reaches_before_rap());
+        let idr = s.end(&facts(true, false));
+        assert_eq!((idr.seq(), idr.rap_seq(), idr.temporal_id()), (3, 3, 0));
+        assert!(idr.is_random_access_point());
+        assert!(!idr.reaches_before_rap());
+        let b = s.end(&FrameFacts {
+            temporal_id: 1,
+            ..facts(false, true)
+        });
+        assert_eq!((b.rap_seq(), b.temporal_id()), (3, 1));
+        assert!(b.is_disposable() && !b.is_random_access_point());
+        assert!(!b.reaches_before_rap());
     }
 
     #[test]
@@ -1131,6 +1156,19 @@ mod tests {
             prev = poc;
         }
         out
+    }
+
+    #[test]
+    fn tier1_full_dpb() {
+        // Each picture keeps the previous 16 in its reference set, one more
+        // than fits beside it. The POC table keeps 15 and the current one.
+        let mut s = DepsState::default();
+        for poc in 0..=17 {
+            let rps: Vec<(i32, bool)> = (0.max(poc - 16)..poc).map(|p| (p, false)).collect();
+            end_pic(&mut s, poc == 0, false, &pic(poc, &rps));
+            assert_eq!(usize::from(s.npocs), (poc as usize + 1).min(MAX_LIVE));
+            assert_eq!(s.pocs[usize::from(s.npocs) - 1].0, poc);
+        }
     }
 
     #[test]

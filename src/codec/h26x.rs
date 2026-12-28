@@ -1203,6 +1203,36 @@ mod tests {
             .collect())
     }
 
+    /// The default SPS is the lowest-id one a PPS refers to, else the
+    /// lowest-id one.
+    #[test]
+    fn set_table_default_sps() {
+        let set = |kind, id, refers_to| KeyedSet {
+            key: SetKey { kind, id },
+            refers_to,
+            nal: bytes::Bytes::new(),
+        };
+        let mut t = SetTable::default();
+        assert_eq!(t.default_sps(), None);
+        t.insert(set(SetKind::Vps, 0, 0));
+        assert_eq!(t.default_sps(), None);
+        t.insert(set(SetKind::Sps, 5, 0));
+        t.insert(set(SetKind::Sps, 3, 0));
+        assert_eq!(t.default_sps(), Some(3));
+        t.insert(set(SetKind::Pps, 0, 5));
+        t.insert(set(SetKind::Pps, 1, 9)); // refers to a missing SPS.
+        assert_eq!(t.default_sps(), Some(5));
+    }
+
+    /// A 3-byte start code at the very start of the data.
+    #[test]
+    fn annex_b_nal_units_at_start() {
+        assert_eq!(
+            nals(Framing::AnnexB, b"\x00\x00\x01\x65ab\x00\x00\x01\x41c").unwrap(),
+            [(0, &b"\x65ab"[..]), (6, &b"\x41c"[..])]
+        );
+    }
+
     #[test]
     fn annex_b_nal_units() {
         // Leading zeros, 4- and 3-byte start codes, an empty NAL unit, and
@@ -1250,6 +1280,141 @@ mod tests {
                 self.0.extend_from_slice(d);
             }
         }
+    }
+
+    /// Pieces beyond what fits in one event's slices go in further events,
+    /// each holding as many as fit.
+    #[test]
+    fn deliver_splits_many_pieces() {
+        struct Events(Vec<(Position, Vec<Vec<u8>>)>);
+        impl crate::codec::VideoHandler<()> for Events {
+            fn frame_start(
+                &mut self,
+                _: &mut crate::codec::VideoFrameStart<'_, ()>,
+            ) -> crate::codec::Accumulate {
+                unreachable!()
+            }
+
+            fn data(&mut self, data: &VideoData<'_>) {
+                self.0.push((
+                    data.position,
+                    data.data.iter().map(|d| d.to_vec()).collect(),
+                ));
+            }
+        }
+        let mut buf = MarkBuf::new(16);
+        buf.extend(b"abcdefghij");
+        buf.advance_unparsed(10);
+        let pieces: Vec<BufRange> = (0..10).map(|pos| BufRange { pos, len: 1 }).collect();
+        let mut h = Events(Vec::new());
+        deliver(&mut h, b"H", &pieces, &buf, true, true);
+        let s = |v: &[&[u8]]| v.iter().map(|d| d.to_vec()).collect::<Vec<_>>();
+        assert_eq!(
+            h.0,
+            [
+                (
+                    Position::Start,
+                    s(&[b"H", b"a", b"b", b"c", b"d", b"e", b"f"])
+                ),
+                (Position::End, s(&[b"g", b"h", b"i", b"j"])),
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "must end by unparsed position 2")]
+    fn check_range_beyond_unparsed() {
+        let mut buf = MarkBuf::new(16);
+        buf.extend(b"abc");
+        buf.advance_unparsed(2);
+        check_range(&buf, 0, 2);
+        check_range(&buf, 1, 2);
+    }
+
+    /// Start codes with extra zero padding, and invalid separators.
+    #[cfg(feature = "h264")]
+    #[test]
+    fn annex_b_scanner_separators() {
+        use crate::codec::h264::Analyzer;
+        let ts = crate::Timestamp::new(0, std::num::NonZeroU32::new(90_000).unwrap(), 0).unwrap();
+        let scan = |data: &[u8]| {
+            let mut buf = MarkBuf::new(64);
+            buf.extend(data);
+            buf.advance_unparsed(buf.end());
+            let mut a = Analyzer::with_parameters(&test_h264_parameters()).unwrap();
+            let mut h = Data::default();
+            a.start_au(ts, ());
+            let mut scanner = AnnexBScanner::Pre {
+                cur: [0x65],
+                bytes_read: 1,
+            };
+            scanner.scan(&buf, 0, data.len(), true, 0, &mut a)?;
+            a.stream(&buf, &mut h);
+            Ok::<_, String>(h.0)
+        };
+        assert_eq!(
+            scan(b"\x88a\x00\x00\x00\x00\x01\x65\x88b").unwrap(),
+            b"\x65\x88a\x65\x88b"
+        );
+        assert_eq!(
+            scan(b"\x88a\x00\x00\x01\x65\x88b").unwrap(),
+            b"\x65\x88a\x65\x88b"
+        );
+        // A start code ending the payload begins no NAL.
+        assert_eq!(scan(b"\x88a\x00\x00\x01").unwrap(), b"\x65\x88a");
+        assert_eq!(
+            scan(b"\x88a\x00\x00\x02").unwrap_err(),
+            "invalid sequence 00 00 02"
+        );
+        assert_eq!(
+            scan(b"\x88a\x00\x00\x00\x02").unwrap_err(),
+            "invalid sequence 00 00 00 02"
+        );
+
+        // A fragment that doesn't end in zeros leaves nothing pinned.
+        let mut buf = MarkBuf::new(64);
+        buf.extend(b"\x88a");
+        buf.advance_unparsed(2);
+        let mut a = Analyzer::with_parameters(&test_h264_parameters()).unwrap();
+        a.start_au(ts, ());
+        let mut scanner = AnnexBScanner::Pre {
+            cur: [0x65],
+            bytes_read: 1,
+        };
+        scanner.scan(&buf, 0, 2, false, 0, &mut a).unwrap();
+        assert_eq!(scanner.pinned_pos(), None);
+    }
+
+    /// A two-byte (H.265) NAL header cut short by the end of the payload.
+    #[cfg(feature = "h265")]
+    #[test]
+    fn annex_b_scanner_incomplete_header() {
+        use crate::codec::h265::Analyzer;
+        let params = crate::codec::VideoParameters::from_h265_parameter_sets([
+            &b"\x40\x01\x0c\x01\xff\xff\x01\x60\x00\x00\x03\x00\xb0\x00\x00\x03\x00\x00\x03\x00\x5a\xac\x0c\x00\x00\x03\x00\x04\x00\x00\x03\x00\x32\xa8"[..],
+            b"\x42\x01\x01\x01\x60\x00\x00\x03\x00\xb0\x00\x00\x03\x00\x00\x03\x00\x5a\xa0\x05\x82\x01\xe1\x63\x6b\x92\x45\x2f\xcd\xc1\x41\x81\x41\x00\x00\x03\x00\x01\x00\x00\x03\x00\x0c\xa1",
+            b"\x44\x01\xc0\xf2\xc6\x8d\x03\xb3\x40",
+        ])
+        .unwrap();
+        let ts = crate::Timestamp::new(0, std::num::NonZeroU32::new(90_000).unwrap(), 0).unwrap();
+        let scan = |data: &[u8], end| {
+            let mut buf = MarkBuf::new(64);
+            buf.extend(data);
+            buf.advance_unparsed(buf.end());
+            let mut a = Analyzer::with_parameters(&params).unwrap();
+            a.start_au(ts, ());
+            let mut scanner = AnnexBScanner::Pre {
+                cur: [0x26, 0x01],
+                bytes_read: 2,
+            };
+            scanner.scan(&buf, 0, data.len(), end, 0, &mut a)
+        };
+        assert_eq!(
+            scan(b"\xaca\x00\x00\x01\x26", true).unwrap_err(),
+            "incomplete NAL header at end of payload"
+        );
+        scan(b"\xaca\x00\x00\x01\x26", false).unwrap();
+        scan(b"\xaca\x00\x00\x01", true).unwrap();
     }
 
     /// Zeros ending a fragment stay pinned by the scanner after the analyzer
@@ -1506,6 +1671,36 @@ mod tests {
 
     /// `TolerantBitReader::finish_rbsp` distinguishes a clean end, data after
     /// the stop bit, and a missing stop bit.
+    /// The bit count follows `se(v)`'s code length, and the other methods
+    /// pass through to the inner reader.
+    #[test]
+    fn tolerant_bit_reader_passthrough() {
+        use h264_reader::rbsp::BitRead as _;
+        let reader = |rbsp| {
+            h264_reader::rbsp::BitReader::new(h264_reader::rbsp::ByteReader::without_skip(rbsp))
+        };
+
+        // se(4) = ue(7) = 0001000, then the stop bit and padding.
+        let mut end = RbspEnd::default();
+        let mut r = TolerantBitReader::new(reader(&b"\x11"[..]), &mut end);
+        assert!(r.byte_aligned());
+        assert!(r.has_more_rbsp_data("a").unwrap());
+        assert_eq!(r.read_se("a").unwrap(), 4);
+        assert!(!r.byte_aligned());
+        assert!(!r.has_more_rbsp_data("b").unwrap());
+        r.finish_rbsp().unwrap();
+        assert_eq!(end.stop_bit_pos, Some(7));
+
+        // An SEI payload ending mid-byte must be followed by its stop bit.
+        let mut end = RbspEnd::default();
+        let mut r = TolerantBitReader::new(reader(&b"\x80"[..]), &mut end);
+        assert!(r.read_bit("a").unwrap());
+        assert!(r.finish_sei_payload().is_err());
+        let mut r = TolerantBitReader::new(reader(&b"\xc0"[..]), &mut end);
+        assert!(r.read_bit("a").unwrap());
+        r.finish_sei_payload().unwrap();
+    }
+
     #[test]
     fn tolerant_bit_reader_finish() {
         use h264_reader::rbsp::BitRead as _;
