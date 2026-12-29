@@ -6,6 +6,8 @@
 *   H.265: reject an SPS or PPS whose scaling list data has an invalid
     `scaling_list_delta_coef`, rather than ignoring the error and parsing the
     rest of the set from the wrong position.
+*   add `UdpTransportOptions::require_same_source` to refuse a `SETUP` response
+    that directs UDP packets to an address other than the RTSP server's.
 
 ## `v0.4.23` (2026-12-28)
 
